@@ -77,7 +77,7 @@ pub(crate) struct Summary {
     pub at: i64,
     pub input_index: i64,
     pub phase: Option<Phase>,
-    pub child: bool,
+    pub parent: String,
 }
 
 pub(super) fn summaries(root: &Path) -> HashMap<String, Summary> {
@@ -100,10 +100,27 @@ pub(super) fn summaries(root: &Path) -> HashMap<String, Summary> {
             };
             (r.text(0), Summary {
                 title: r.text(1), at: time::parse_iso(&r.text(2)).unwrap_or(0),
-                input_index: r.int(3), phase, child: !r.text(6).is_empty(),
+                input_index: r.int(3), phase, parent: r.text(6).to_ascii_lowercase(),
             })
         },
     ).unwrap_or_default().into_iter().collect()
+}
+
+/// Bubble activity through nested workers to their top-level conversation.
+pub(super) fn worker_activity(summaries: &HashMap<String, Summary>, cutoff: i64) -> HashMap<String, i64> {
+    let mut activity: HashMap<String, i64> = HashMap::new();
+    for worker in summaries.values().filter(|s| !s.parent.is_empty() && s.phase == Some(Phase::Active) && s.at >= cutoff) {
+        let mut parent = worker.parent.as_str();
+        for _ in 0..8 {
+            let Some(summary) = summaries.get(parent) else { break };
+            if summary.parent.is_empty() {
+                activity.entry(parent.into()).and_modify(|at| *at = (*at).max(worker.at)).or_insert(worker.at);
+                break;
+            }
+            parent = &summary.parent;
+        }
+    }
+    activity
 }
 
 #[derive(Clone, Copy)]

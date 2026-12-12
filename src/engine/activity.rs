@@ -15,6 +15,11 @@ pub struct Activity {
     pub updated_ms: i64,
 }
 
+pub(super) struct Delegated {
+    pub root: Activity,
+    pub worker: Activity,
+}
+
 type Open = unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int;
 type Busy = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type Prepare = unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
@@ -157,18 +162,47 @@ impl Row<'_> {
     }
 }
 
-pub fn recent_user_sessions(database: &Path, cutoff_ms: i64, limit: usize) -> Vec<Activity> {
+pub(super) fn recent_user_sessions(database: &Path, cutoff_ms: i64, limit: usize) -> Vec<(Activity, bool)> {
     let Some(db) = Database::open(database) else { return Vec::new() };
+    // Include recently archived IDs even when Codex has moved the rollout
+    // out of sessions. They can still have a visible row in the running HUD.
     let sql = format!(
-        "SELECT id, rollout_path, updated_at_ms FROM threads WHERE archived = 0 AND thread_source = 'user' \
+        "SELECT id, rollout_path, updated_at_ms, archived FROM threads WHERE thread_source = 'user'
          AND updated_at_ms >= {cutoff_ms} ORDER BY updated_at_ms DESC LIMIT {}",
         limit.clamp(1, 256)
     );
-    db.query(&sql, |row| Activity { session_id: row.text(0), rollout_path: row.text(1), updated_ms: row.int(2) })
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| !r.session_id.is_empty() && !r.rollout_path.is_empty() && r.updated_ms > 0)
-        .collect()
+    db.query(&sql, |row| {
+        let entry = Activity { session_id: row.text(0), rollout_path: row.text(1), updated_ms: row.int(2) };
+        (entry, row.int(3) != 0)
+    }).unwrap_or_default()
+}
+
+/// Walk from recent workers towards their user-owned thread. An open edge
+/// only means the child is still attached; its rollout determines liveness.
+pub(super) fn recent_workers(database: &Path, cutoff_ms: i64, limit: usize) -> Option<Vec<Delegated>> {
+    let db = Database::open(database)?;
+    let sql = format!(
+        "WITH RECURSIVE workers AS (
+             SELECT id, rollout_path, updated_at_ms FROM threads
+             WHERE thread_source = 'subagent' AND archived = 0 AND updated_at_ms >= {cutoff_ms}
+             ORDER BY updated_at_ms DESC LIMIT {}
+         ), lineage(child, ancestor, depth) AS (
+             SELECT w.id, e.parent_thread_id, 1 FROM workers w
+             JOIN thread_spawn_edges e ON e.child_thread_id = w.id WHERE e.status = 'open'
+             UNION ALL
+             SELECT l.child, e.parent_thread_id, l.depth + 1 FROM lineage l
+             JOIN thread_spawn_edges e ON e.child_thread_id = l.ancestor
+             WHERE e.status = 'open' AND l.depth < 8
+         )
+         SELECT r.id, r.rollout_path, r.updated_at_ms, w.id, w.rollout_path, w.updated_at_ms
+         FROM lineage l JOIN workers w ON w.id = l.child JOIN threads r ON r.id = l.ancestor
+         WHERE r.thread_source = 'user' AND r.archived = 0",
+        limit.clamp(1, 256)
+    );
+    db.query(&sql, |row| Delegated {
+        root: Activity { session_id: row.text(0), rollout_path: row.text(1), updated_ms: row.int(2) },
+        worker: Activity { session_id: row.text(3), rollout_path: row.text(4), updated_ms: row.int(5) },
+    })
 }
 
 /// `\\?\C:\...` → `C:\...`, `\\?\UNC\server\share` → `\\server\share`.

@@ -43,12 +43,18 @@ tight and a fully spread layout; type never scales and the bubble never reflows 
 - `~/.codex/sessions/**.jsonl` (and the optional isolated `~/.codex-deepseek` profile): only
   `token_count`, lifecycle events and `turn_context` (model, workspace leaf) are parsed; titles come
   from `session_index.jsonl`.
-- The 5-hour and weekly allowance comes from `token_count.rate_limits` in the session logs. The
+- The newest Codex account reading supplies all available windows together. A weekly-only
+  plan clears an older 5-hour reading throughout the HUD and allowance guard. The
   official local `codex app-server` read runs every 30 seconds during activity and every 2 minutes idle.
 - Incremental per-file offsets plus a recursive directory watch; a full scan only at start, on
   watcher overflow and every minute. Directory creation/moves also trigger discovery. The local
   activity index is queried every 2 seconds during activity and every 5 seconds idle, without relying
   on database/WAL file timestamps. Partially written new headers retain a forward reader at byte zero.
+  File and index changes trigger discovery. Task activity comes from turn events, progress
+  and usage records, so a settings write cannot revive an old conversation.
+- The spawn index links recent child threads to their top-level tasks. The HUD checks each child's
+  latest turn boundary before extending the parent task's activity. Child threads share the parent's
+  row and do not feed its token counters.
 
 ### DeepSeek Harness
 
@@ -72,9 +78,12 @@ tight and a fully spread layout; type never scales and the bubble never reflows 
   tokens relative to the app's auto-compaction limit. Actual account charges are unavailable.
 - Gemini 5-hour and weekly allowance comes from the desktop app's local quota-summary RPC.
   The HUD uses the running desktop daemon's loopback header without reading Google account
-  credentials. Reads occur about every 15 seconds during active tasks, every two minutes
-  while idle, and when Settings requests a fresh reading. Missing or expired readings
-  stay unavailable.
+  credentials. The quota RPC requests a refresh from the desktop app because its default
+  response can remain cached while a task consumes quota. Reads occur about every 8 seconds
+  during active tasks, every two minutes while idle, and when Settings requests a fresh reading.
+  Missing or expired readings stay unavailable.
+- Recent running child conversations extend the activity of their top-level conversation through
+  the summaries index, including nested delegation.
 - Local field mapping reference: [AGY Lens](https://github.com/xukp20/agy-lens).
   Source badge artwork: [Google Antigravity press assets](https://antigravity.google/press).
 

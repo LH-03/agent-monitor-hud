@@ -62,13 +62,13 @@ Agent notices require the feature to be enabled. Permission, effect, color, inte
 
 ## Agents
 
-Source switches filter local task monitoring. Codex subscription readings are account-level values with observation times. DeepSeek balance requires a saved key; its row distinguishes pending, successful and failed reads. Account updates refresh an open settings window even when there is no visible task. The key is stored separately from the settings document.
+Source switches filter local task monitoring. Codex uses the newest account reading and shows the windows it reports. Weekly-only plans display a single weekly percentage. DeepSeek balance requires a saved key; its row distinguishes pending, successful and failed reads. Account updates refresh an open settings window even when there is no visible task. The key is stored separately from the settings document.
 
 Codex uses the newest observation per quota window, with background reads every 30 seconds while active and every 2 minutes while idle. DeepSeek checks about every 5 seconds during activity and every minute idle, with debounced reads after usage changes or a turn ends. Opening Settings refreshes account readings with a short throttle.
 
 ### API price estimates
 
-The bundled catalog covers GPT-6.2 Astra and Sol, earlier GPT models and DeepSeek Flash/Pro. See the supported providers’ [OpenAI](https://developers.openai.com/api/docs/pricing) and [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing/) pricing references.
+The bundled catalog covers GPT-6.3 Astra, GPT-6.2 Astra and Sol, earlier GPT models and DeepSeek Flash/Pro. See the supported providers’ [OpenAI](https://developers.openai.com/api/docs/pricing) and [DeepSeek](https://api-docs.deepseek.com/quick_start/pricing/) pricing references.
 
 The full prompt size, including cached tokens and cache writes, selects the long-context tier. Above 272,000 tokens for the listed GPT-6 and GPT-5.6 models, input and cache rates double and output rates increase by 50%.
 

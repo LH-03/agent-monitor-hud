@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.5.0 - Quota accuracy and task activity
+
+- Show only the quota windows in the latest Codex account reading. A weekly-only plan now clears the previous 5-hour reading in the HUD, Settings and allowance guard.
+- Keep Codex and Antigravity parent tasks active while their subagents work. Filter out archived sessions and prevent settings changes from reviving finished Codex tasks.
+- Ask the Antigravity desktop app to refresh Gemini quota about every 8 seconds during active tasks.
+- Add GPT-6.3 Astra API estimates, including separate cache rates and long-context pricing. Update GPT-5.6 Sol rates.
+
 ## 4.4.0 - Google Antigravity desktop
 
 - Monitor local Antigravity 2 desktop conversations, including task status, context pressure, cached input, fresh input, output and sampled model throughput.

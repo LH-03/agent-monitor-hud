@@ -3,7 +3,7 @@
 
 use crate::util::time;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::Path;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -166,12 +166,13 @@ pub fn read(home: &Path) -> Option<Reading> {
             "Connect-Protocol-Version: 1\r\nContent-Type: application/json\r\nX-Codeium-Csrf-Token: {}\r\n",
             hub.csrf_token
         );
-        let request = json!({"metadata": {"ideName": "antigravity", "extensionName": "antigravity", "ideVersion": "unknown", "locale": "en"}}).to_string();
+        // With no refresh flag, the desktop daemon replays its cached summary.
+        let request = br#"{"request":{},"forceRefresh":true}"#;
         if let Ok((200, body)) = crate::util::http::post_loopback(
             port,
             w!("/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"),
             &headers,
-            request.as_bytes(),
+            request,
         ) {
             if let Some(reading) = parse(&body, time::now_ms()) {
                 return Some(reading);

@@ -282,7 +282,7 @@ fn run(mut engine: Engine, catalog: Catalog, rx: Receiver<Command>, self_tx: Sen
         if !agy_running && now >= agy_next && engine.settings.sources.antigravity {
             agy_running = true;
             agy_last = now;
-            agy_next = now + if agy_active { 15_000 } else { 120_000 };
+            agy_next = now + if agy_active { 8_000 } else { 120_000 };
             let tx = self_tx.clone();
             let home = paths.home.clone();
             std::thread::spawn(move || {

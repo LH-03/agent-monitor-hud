@@ -17,14 +17,14 @@ pub fn post_loopback(port: u16, route: PCWSTR, headers: &str, body: &[u8]) -> Re
 }
 
 fn request(host: PCWSTR, route: PCWSTR, headers: &str, local_post: Option<(u16, &[u8])>) -> Result<(u32, String), ()> {
-    let (access, verb, port, data, flags, timeout) = match local_post {
-        Some((port, data)) => (WINHTTP_ACCESS_TYPE_NO_PROXY, w!("POST"), port, data, WINHTTP_OPEN_REQUEST_FLAGS::default(), 2_000),
-        None => (WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, w!("GET"), 443, &[][..], WINHTTP_FLAG_SECURE, 8_000),
+    let (access, verb, port, data, flags) = match local_post {
+        Some((port, data)) => (WINHTTP_ACCESS_TYPE_NO_PROXY, w!("POST"), port, data, WINHTTP_OPEN_REQUEST_FLAGS::default()),
+        None => (WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, w!("GET"), 443, &[][..], WINHTTP_FLAG_SECURE),
     };
     unsafe {
         let session = Handle(WinHttpOpen(w!("AgentMonitorHUD/4.1"), access, PCWSTR::null(), PCWSTR::null(), 0));
         if session.0.is_null() { return Err(()); }
-        let _ = WinHttpSetTimeouts(session.0, 4000, 4000, 4000, timeout);
+        let _ = WinHttpSetTimeouts(session.0, 4000, 4000, 4000, 8000);
         let connect = Handle(WinHttpConnect(session.0, host, port, 0));
         if connect.0.is_null() { return Err(()); }
         let request = Handle(WinHttpOpenRequest(connect.0, verb, route, PCWSTR::null(), PCWSTR::null(), std::ptr::null(), flags));

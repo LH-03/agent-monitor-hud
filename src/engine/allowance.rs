@@ -10,12 +10,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Official {
-    pub at: i64,
-    pub weekly: Option<f64>,
-    pub five_hour: Option<f64>,
-}
+pub type Official = super::codex::Allowance;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 

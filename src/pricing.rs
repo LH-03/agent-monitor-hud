@@ -348,7 +348,7 @@ mod tests {
         assert!(c.loaded());
         let mut s = Snapshot { model: "gpt-5.6".into(), task_input: 1_000_000, task_cached: 500_000, task_output: 100_000, ..Default::default() };
         let cost = c.estimate(&s).unwrap();
-        assert!((cost - (0.5 * 4.0 + 0.5 * 0.4 + 0.1 * 20.0)).abs() < 1e-9);
+        assert!((cost - (0.5 * 5.0 + 0.5 * 0.5 + 0.1 * 30.0)).abs() < 1e-9);
         s.model = "brand-new-model".into();
         assert!(c.estimate(&s).is_none());
 
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn gpt_6_2_cache_prices_and_long_context_threshold() {
+    fn gpt_cache_prices_and_long_context_threshold() {
         let catalog = Catalog::load("", std::path::Path::new("."));
         let tokens = Tokens {
             input: 100_000,
@@ -376,7 +376,11 @@ mod tests {
             output: 10_000,
             ..Default::default()
         };
-        for (model, short, long) in [("gpt-6.2-astra", 0.956, 1.712), ("gpt-6.2-sol", 0.239, 0.428)] {
+        for (model, short, long) in [
+            ("gpt-6.3-astra", 0.956, 1.712),
+            ("gpt-6.2-astra", 0.956, 1.712),
+            ("gpt-6.2-sol", 0.239, 0.428),
+        ] {
             assert!((catalog.call(model, tokens, 272_000, 1).unwrap() - short).abs() < 1e-9, "{model}");
             assert!((catalog.call(model, tokens, 272_001, 1).unwrap() - long).abs() < 1e-9, "{model}");
         }

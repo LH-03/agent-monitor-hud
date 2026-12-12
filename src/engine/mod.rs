@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 const PER_TASK_BUDGET: u64 = 256 * 1024;
 const GLOBAL_BUDGET: u64 = 4 * 1024 * 1024;
 const RUNTIME_FRESH_MS: i64 = 3 * 60 * 1000;
+const DELEGATED_FRESH_MS: i64 = 10 * 60 * 1000;
 const OPEN_TURN_RETENTION_MS: i64 = 2 * 60 * 60 * 1000;
 const DSH_TURN_ACTIVE_MS: i64 = 10 * 60 * 1000;
 const MAX_TASKS: usize = 64;
@@ -126,10 +127,10 @@ pub struct Task {
     pub identity_found: bool,
     pub read_blocked: bool,
     pub runtime_activity_at: i64,
+    worker_activity_at: i64,
     pub dismissed: bool,
     pub waiting_since: i64,
-    weekly: Option<(f64, i64)>,
-    five_hour: Option<(f64, i64)>,
+    allowance: codex::Allowance,
     reader: jsonl::IncrementalReader,
     dsh: Option<Box<dsh::Projection>>,
     antigravity: Option<Box<antigravity::Reader>>,
@@ -154,7 +155,7 @@ impl Task {
             speed: speed::Tracker::default(),
             stamp,
             last_usage_at: MIN,
-            last_activity_at: stamp.write_ms,
+            last_activity_at: if source == Source::Codex { MIN } else { stamp.write_ms },
             last_read_error_at: MIN,
             last_rendered_status: "",
             terminal: "",
@@ -179,10 +180,10 @@ impl Task {
             identity_found: false,
             read_blocked: false,
             runtime_activity_at: MIN,
+            worker_activity_at: MIN,
             dismissed: false,
             waiting_since: MIN,
-            weekly: None,
-            five_hour: None,
+            allowance: codex::Allowance::default(),
             reader: jsonl::IncrementalReader::default(),
             dsh: None,
             antigravity: None,
@@ -220,7 +221,28 @@ impl Task {
     }
 
     fn activity_reference(&self) -> i64 {
-        self.last_activity_at.max(self.last_usage_at).max(self.runtime_activity_at).max(self.stamp.write_ms)
+        let activity = self.last_activity_at.max(self.last_usage_at);
+        if self.source == Source::Codex {
+            // Index and filesystem writes also occur on rename, restore and settings changes.
+            activity
+        } else {
+            activity.max(self.stamp.write_ms)
+        }
+    }
+
+    fn discovery_reference(&self) -> i64 {
+        self.activity_reference().max(self.runtime_activity_at).max(self.stamp.write_ms)
+    }
+
+    fn observe_allowance(&mut self, reading: codex::Allowance) {
+        if reading.available() && reading.at >= self.allowance.at {
+            self.allowance = reading;
+        }
+    }
+
+    fn has_live_workers(&self, now: i64) -> bool {
+        now - self.worker_activity_at <= DELEGATED_FRESH_MS
+            && !matches!(self.terminal, "aborted" | "error")
     }
 }
 
@@ -333,11 +355,27 @@ pub struct Engine {
     pub antigravity_quota: Option<antigravity_quota::Reading>,
     last_full_scan: i64,
     last_activity_query: i64,
+    codex_workers: HashMap<PathBuf, WorkerTail>,
+}
+
+#[derive(Clone, Copy)]
+struct WorkerTail {
+    stamp: FileStamp,
+    indexed_at: i64,
+    open: bool,
 }
 
 pub fn path_key(path: &Path) -> String {
     let text = path.to_string_lossy();
     activity::normalize_extended(&text).replace('/', "\\").to_lowercase()
+}
+
+fn indexed_rollout(entry: &activity::Activity, sessions: &Path) -> Option<PathBuf> {
+    let path = PathBuf::from(activity::normalize_extended(&entry.rollout_path));
+    (path_key(&path).starts_with(&format!("{}\\", path_key(sessions)))
+        && !entry.session_id.is_empty()
+        && codex::session_id_from_path(&path).eq_ignore_ascii_case(&entry.session_id))
+        .then_some(path)
 }
 
 impl Engine {
@@ -372,6 +410,7 @@ impl Engine {
             antigravity_quota: None,
             last_full_scan: MIN,
             last_activity_query: MIN,
+            codex_workers: HashMap::new(),
         }
     }
 
@@ -488,40 +527,75 @@ impl Engine {
             // Open writers can leave the database/WAL timestamp unchanged,
             // and a WAL reuses its allocation. Query the small indexed table
             // at the discovery cadence instead of caching those file stamps.
-            for activity in activity::recent_user_sessions(&profile.database_path, cutoff, MAX_TASKS) {
-                let path = PathBuf::from(activity::normalize_extended(&activity.rollout_path));
-                if !path_key(&path).starts_with(&path_key(&profile.sessions_root))
-                    || !codex::session_id_from_path(&path).eq_ignore_ascii_case(&activity.session_id)
-                {
+            for (activity, archived) in activity::recent_user_sessions(&profile.database_path, cutoff, MAX_TASKS * 2) {
+                if activity.session_id.is_empty() { continue; }
+                if archived {
+                    for task in self.tasks.values_mut().filter(|t| t.profile == profile.id && t.session_id == activity.session_id) {
+                        changed |= !task.internal;
+                        task.internal = true;
+                    }
                     continue;
                 }
+                let Some(path) = indexed_rollout(&activity, &profile.sessions_root) else { continue };
                 let Some(stamp) = fsx::stamp(&path) else { continue };
                 changed |= self.ensure_task(&path, stamp, Source::Codex, profile.id, now);
                 if let Some(task) = self.tasks.get_mut(&path_key(&path)) {
+                    if task.internal && task.session_id == activity.session_id {
+                        task.internal = false;
+                        changed = true;
+                    }
                     if activity.updated_ms > task.runtime_activity_at {
                         task.runtime_activity_at = activity.updated_ms;
                         changed = true;
-                        // A newer heartbeat after a completion means Codex continued
-                        // the task (e.g. through a background worker).
-                        if !task.terminal.is_empty()
-                            && task.runtime_activity_at
-                                > task.terminal_at + self.settings.attention.completion_grace_seconds.max(2) * 1000
-                            && task.runtime_activity_at > now - RUNTIME_FRESH_MS
-                        {
-                            task.clear_terminal();
-                            task.clear_pending();
-                            if matches!(task.attention_reason, "completed") {
-                                task.attention_reason = "";
-                                task.attention_until = MIN;
-                            }
-                        }
                     }
                 }
             }
+            changed |= self.scan_codex_workers(&profile, now);
         }
+        self.codex_workers.retain(|_, tail| now - tail.indexed_at <= DELEGATED_FRESH_MS);
         changed |= self.scan_antigravity(now, cutoff);
         if changed {
             self.revision += 1;
+        }
+        changed
+    }
+
+    fn scan_codex_workers(&mut self, profile: &codex::Profile, now: i64) -> bool {
+        let Some(workers) = activity::recent_workers(&profile.database_path, now - DELEGATED_FRESH_MS, MAX_TASKS) else {
+            // Older indexes or brief SQLite locks fall back to existing state.
+            return false;
+        };
+        let mut pulses: HashMap<String, i64> = HashMap::new();
+        let mut changed = false;
+        for worker in workers {
+            let Some(path) = indexed_rollout(&worker.worker, &profile.sessions_root) else { continue };
+            let Some(stamp) = fsx::stamp(&path) else { continue };
+            let previous = self.codex_workers.get(&path).copied();
+            let indexed_at = worker.worker.updated_ms.min(now);
+            let open = if let Some(memo) = previous.filter(|m| m.stamp == stamp && m.indexed_at == indexed_at) {
+                memo.open
+            } else {
+                let known_open = previous.is_some_and(|m| m.open && m.stamp.create_ms == stamp.create_ms && m.stamp.size <= stamp.size);
+                let Ok(turn) = codex::worker_turn(&path, known_open) else { continue };
+                let open = turn.unwrap_or(known_open);
+                self.codex_workers.insert(path, WorkerTail { stamp, indexed_at, open });
+                open
+            };
+            if !open { continue; }
+            let Some(root) = indexed_rollout(&worker.root, &profile.sessions_root) else { continue };
+            let Some(stamp) = fsx::stamp(&root) else { continue };
+            changed |= self.ensure_task(&root, stamp, Source::Codex, profile.id, now);
+            pulses.entry(path_key(&root)).and_modify(|at| *at = (*at).max(indexed_at)).or_insert(indexed_at);
+        }
+        changed | self.update_worker_activity(Source::Codex, profile.id, &pulses)
+    }
+
+    fn update_worker_activity(&mut self, source: Source, profile: &str, pulses: &HashMap<String, i64>) -> bool {
+        let mut changed = false;
+        for task in self.tasks.values_mut().filter(|t| t.source == source && t.profile == profile) {
+            let at = pulses.get(&task.key).copied().unwrap_or(MIN);
+            changed |= at != task.worker_activity_at;
+            task.worker_activity_at = at;
         }
         changed
     }
@@ -553,7 +627,8 @@ impl Engine {
     }
 
     pub fn activity_query_due(&self, now: i64) -> bool {
-        let live = self.tasks.values().any(|t| t.source != Source::Dsh && self.source_enabled(t) && (t.turn_open || now - t.activity_reference() <= RUNTIME_FRESH_MS));
+        let live = self.tasks.values().any(|t| !t.internal && t.source != Source::Dsh && self.source_enabled(t)
+            && (t.turn_open || t.has_live_workers(now) || now - t.activity_reference() <= RUNTIME_FRESH_MS));
         now - self.last_activity_query >= if live { 2000 } else { 5000 }
     }
 
@@ -702,15 +777,15 @@ impl Engine {
                 if !h.workspace.is_empty() {
                     task.workspace = h.workspace.clone();
                 }
-                task.weekly = h.weekly;
-                task.five_hour = h.five_hour;
+                task.allowance = h.allowance;
+                task.last_activity_at = h.last_activity_at.unwrap_or(MIN).min(now);
                 task.turn_open = h.turn_open;
                 task.speed = speed::hydrate_codex(&task.path, &task.model, now);
                 if let Some(usage) = &h.usage {
                     let mut snapshot = usage.to_snapshot();
                     snapshot.model = task.model.clone();
                     snapshot.workspace = task.workspace.clone();
-                    apply_allowance(&mut snapshot, task.weekly, task.five_hour);
+                    task.allowance.apply(&mut snapshot);
                     snapshot.cost_usd = self.costs.observe(&task.key, &snapshot, &self.pricing);
                     task.last_usage_at = snapshot.timestamp;
                     task.snapshot = Some(snapshot);
@@ -720,7 +795,7 @@ impl Engine {
                     task.terminal = status;
                     task.terminal_at = at;
                     // Already past its retention: hide without replaying the exit cue.
-                    if at + (self.settings.terminal_hold_seconds * 1000.0) as i64 <= now {
+                    if status == "silent" || at + (self.settings.terminal_hold_seconds * 1000.0) as i64 <= now {
                         task.exit_started = true;
                         task.exit_completed = true;
                     }
@@ -833,9 +908,10 @@ impl Engine {
         }
         let root = antigravity::root(&self.paths.home);
         let summaries = antigravity::summaries(&root);
+        let worker_activity = antigravity::worker_activity(&summaries, now - DELEGATED_FRESH_MS);
         let mut candidates: HashMap<_, _> = antigravity::sessions(&root, cutoff).into_iter().collect();
         for (id, summary) in &summaries {
-            if !summary.child && summary.at >= cutoff {
+            if summary.parent.is_empty() && (summary.at >= cutoff || worker_activity.contains_key(id)) {
                 if let Some(path) = antigravity::session_path(&root, id) {
                     if let Some(stamp) = fsx::stamp(&path) {
                         candidates.entry(path).or_insert(stamp);
@@ -847,13 +923,17 @@ impl Engine {
             candidates.entry(task.path.clone()).or_insert(task.stamp);
         }
         let mut candidates: Vec<_> = candidates.into_iter().collect();
-        candidates.sort_unstable_by_key(|(_, stamp)| std::cmp::Reverse(stamp.write_ms));
+        candidates.sort_unstable_by_key(|(path, stamp)| {
+            let worker_at = path.file_stem().and_then(|s| s.to_str()).and_then(|id| worker_activity.get(id)).copied().unwrap_or(MIN);
+            std::cmp::Reverse(stamp.write_ms.max(worker_at))
+        });
         let mut changed = false;
+        let mut pulses = HashMap::new();
         for (path, stamp) in candidates.into_iter().take(MAX_TASKS) {
             let key = path_key(&path);
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
             let summary = summaries.get(&id.to_ascii_lowercase());
-            if summary.is_some_and(|s| s.child) {
+            if summary.is_some_and(|s| !s.parent.is_empty()) {
                 if let Some(task) = self.tasks.get_mut(&key) {
                     changed |= !task.internal;
                     task.internal = true;
@@ -861,6 +941,9 @@ impl Engine {
                 continue;
             }
             self.ensure_task(&path, stamp, Source::Antigravity, "antigravity", now);
+            if let Some(at) = worker_activity.get(&id.to_ascii_lowercase()) {
+                pulses.insert(key.clone(), (*at).min(now));
+            }
             let Some(task) = self.tasks.get_mut(&key) else { continue };
             let Some(agy) = &mut task.antigravity else { continue };
             // Idle rows with a stable summary and fully consumed telemetry
@@ -956,7 +1039,7 @@ impl Engine {
             }
             changed |= initial || state_changed || identity_changed || usage_changed || title_changed;
         }
-        changed
+        changed | self.update_worker_activity(Source::Antigravity, "antigravity", &pulses)
     }
 
     // ------------------------------------------------------------------ polling
@@ -971,7 +1054,7 @@ impl Engine {
         let keys: Vec<String> = self
             .tasks
             .values()
-            .filter(|t| t.source != Source::Antigravity && !t.internal && (t.activity_reference() >= now - window || t.turn_open))
+            .filter(|t| t.source != Source::Antigravity && !t.internal && (t.discovery_reference() >= now - window || t.turn_open))
             .map(|t| t.key.clone())
             .collect();
         let mut changed = false;
@@ -997,15 +1080,21 @@ impl Engine {
             self.backlog.remove(key);
             return false;
         }
-        let Some(stamp) = fsx::stamp(&task.path) else { return false };
+        let Some(stamp) = fsx::stamp(&task.path) else {
+            if matches!(task.path.try_exists(), Ok(false)) {
+                let removed = self.tasks.remove(key).unwrap();
+                self.pool.release(removed.number, self.settings.number_cooldown_seconds, now);
+                self.backlog.remove(key);
+                self.revision += 1;
+                return true;
+            }
+            return false;
+        };
         if stamp.size == task.reader.offset && stamp.write_ms <= task.stamp.write_ms && !task.reader.has_unread {
             return false;
         }
         let grew = stamp.size > task.reader.offset || stamp.write_ms > task.stamp.write_ms;
         task.stamp = stamp;
-        if grew {
-            task.last_activity_at = task.last_activity_at.max(stamp.write_ms.min(now));
-        }
         let settings = &self.settings;
         let mut records: Vec<Vec<u8>> = Vec::new();
         let source = task.source;
@@ -1033,6 +1122,12 @@ impl Engine {
             Source::Codex => {
                 if restarted {
                     task.snapshot = None;
+                    task.allowance = codex::Allowance::default();
+                    task.last_activity_at = MIN;
+                    task.last_usage_at = MIN;
+                    task.turn_open = false;
+                    task.clear_pending();
+                    task.clear_terminal();
                     task.speed = speed::Tracker::default();
                 }
                 for line in &records {
@@ -1059,9 +1154,7 @@ impl Engine {
                     if let Some(event) = speed::codex_event(line) { task.speed.observe(event); }
                     if let Some(record) = codex::parse_record(line, now) {
                         changed |= apply_codex(task, record, now, settings, &self.pricing, &mut self.costs, &mut self.attention_seq);
-                        if task.last_usage_at == now {
-                            self.last_usage_at = now;
-                        }
+                        self.last_usage_at = self.last_usage_at.max(task.last_usage_at);
                     }
                 }
             }
@@ -1160,9 +1253,9 @@ impl Engine {
             .tasks
             .values()
             .filter(|t| {
-                let idle_for = now - t.activity_reference();
+                let idle_for = now - t.discovery_reference();
                 let visible = is_visible(t, now, &settings, self.source_enabled(t));
-                !visible && idle_for > window && !(t.turn_open && idle_for < OPEN_TURN_RETENTION_MS)
+                !visible && !t.has_live_workers(now) && idle_for > window && !(t.turn_open && idle_for < OPEN_TURN_RETENTION_MS)
             })
             .map(|t| t.key.clone())
             .collect();
@@ -1297,7 +1390,7 @@ impl Engine {
                     notice: t.notice.clone().filter(|n| n.until > now),
                     context_level: t.context_level,
                     context_alert_until: t.context_alert_until,
-                    exit_started: t.exit_started,
+                    exit_started: t.exit_started && !t.has_live_workers(now),
                     exit_completed: t.exit_completed,
                     exit_until: t.exit_until,
                     exit_revision: t.exit_revision,
@@ -1366,11 +1459,11 @@ impl Engine {
         if self.last_read_error_at != MIN && (now - self.last_read_error_at) as f64 <= self.settings.error_hold_seconds * 1000.0 {
             return "error";
         }
-        let Some(display) = display else { return "idle" };
         // Any task that is actively running keeps the overall light active.
         if keys.iter().any(|k| self.status(&self.tasks[k], now) == "active") {
             return "active";
         }
+        let Some(display) = display else { return "idle" };
         let reference = if self.last_usage_at != MIN { self.last_usage_at } else { display.timestamp };
         let age = (now - reference) as f64 / 1000.0;
         if age <= self.settings.active_seconds {
@@ -1407,7 +1500,7 @@ impl Engine {
                     provider: t.provider.clone(),
                     profile: t.profile.to_string(),
                     agent: t.source.agent_name().to_string(),
-                    updated_at: time::local_iso(t.last_usage_at),
+                    updated_at: time::local_iso(t.last_usage_at.max(t.last_activity_at).max(t.worker_activity_at)),
                 }
             })
             .collect()
@@ -1423,36 +1516,90 @@ fn resolve_client(value: &str, profile: Option<&codex::Profile>) -> &'static str
     }
 }
 
-/// Account-level windows use the newest observation, independently per window.
-fn codex_allowance<'a>(tasks: impl Iterator<Item = &'a Task>, official: Option<&allowance::Official>) -> (Option<f64>, Option<f64>, Option<i64>) {
-    let mut weekly = None;
-    let mut five = None;
-    for task in tasks.filter(|t| t.source.quota_source(&t.provider, t.profile) == Some(Source::Codex)) {
-        if let Some(value) = task.weekly {
-            if weekly.is_none_or(|(_, at)| value.1 > at) {
-                weekly = Some(value);
-            }
-        }
-        if let Some(value) = task.five_hour {
-            if five.is_none_or(|(_, at)| value.1 > at) {
-                five = Some(value);
-            }
-        }
-    }
-    if let Some(official) = official {
-        if let Some(value) = official.weekly.filter(|_| weekly.is_none_or(|(_, at)| official.at >= at)) {
-            weekly = Some((value, official.at));
-        }
-        if let Some(value) = official.five_hour.filter(|_| five.is_none_or(|(_, at)| official.at >= at)) {
-            five = Some((value, official.at));
-        }
-    }
-    (five.map(|f| f.0), weekly.map(|w| w.0), weekly.map(|w| w.1).max(five.map(|f| f.1)))
+/// The windows belong to a single account observation. A new weekly-only
+/// reading retires the five-hour window from an earlier plan, and vice versa.
+fn codex_allowance<'a>(tasks: impl Iterator<Item = &'a Task>, official: Option<&'a allowance::Official>) -> (Option<f64>, Option<f64>, Option<i64>) {
+    let newest = tasks
+        .filter(|t| !t.internal && t.source.quota_source(&t.provider, t.profile) == Some(Source::Codex))
+        .map(|t| &t.allowance)
+        .chain(official)
+        .filter(|a| a.available())
+        .max_by_key(|a| a.at);
+    newest.map_or((None, None, None), |a| (a.five_hour, a.weekly, Some(a.at)))
 }
 
 #[cfg(test)]
 mod account_tests {
     use super::*;
+
+    #[test]
+    fn live_worker_keeps_the_root_active_until_it_finishes() {
+        let mut settings = Settings::from(&crate::config::defaults());
+        settings.attention.completion_grace_seconds = 0;
+        let now = 10_000_000;
+        let mut task = Task::new("root".into(), PathBuf::new(), Source::Codex, codex::DEFAULT_PROFILE, 1, FileStamp::default());
+        task.identity_found = true;
+        task.worker_activity_at = now;
+        assert!(is_visible(&task, now, &settings, true));
+        assert_eq!(status_of(&task, false, now, &settings), "active");
+        assert_eq!(status_of(&task, true, now, &settings), "paused");
+        assert!(!is_visible(&task, now + DELEGATED_FRESH_MS + 1, &settings, true));
+
+        let mut seq = 0;
+        begin_completion(&mut task, String::new(), now, now, &settings, &mut seq);
+        assert_eq!(status_of(&task, false, now, &settings), "active");
+        task.worker_activity_at = MIN;
+        assert!(confirm_completion(&mut task, now + 1000, &settings, &mut seq));
+        assert_eq!(status_of(&task, false, now + 1000, &settings), "completed");
+    }
+
+    #[test]
+    fn settings_writes_do_not_revive_old_turns_and_new_work_resumes() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("hud-resume-{}", std::process::id()));
+        let paths = HudPaths {
+            plugin_root: root.clone(), state_root: root.join("state"), config_path: root.join("settings.json"),
+            home: root.clone(), codex_home: root.join("codex"), deepseek_home: root.join("deepseek"),
+            dsh_root: root.join("dsh"),
+        };
+        let day = paths.codex_home.join("sessions/2026/12/12");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = day.join("rollout-2026-12-12T12-00-00-00000000-0000-0000-0000-000000000012.jsonl");
+        let mut writer = std::fs::File::create(&path).unwrap();
+        let now = time::now_ms();
+        let old = time::utc_iso(now - 7 * 86_400_000);
+        let current = time::utc_iso(now);
+        let mut append = |event: serde_json::Value| writeln!(writer, "{event}").unwrap();
+        append(serde_json::json!({"type":"session_meta","payload":{"id":"00000000-0000-0000-0000-000000000012","source":"vscode"}}));
+        append(serde_json::json!({"type":"event_msg","timestamp":old,"payload":{"type":"task_started","turn_id":"old"}}));
+        append(serde_json::json!({"type":"event_msg","timestamp":old,"payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"used_percent":90}}}}));
+        append(serde_json::json!({"type":"event_msg","timestamp":old,"payload":{"type":"task_complete","turn_id":"old","last_agent_message":null}}));
+        let settings_event = serde_json::json!({"type":"event_msg","timestamp":current,"payload":{"type":"thread_settings_applied"}});
+        append(settings_event.clone());
+        let mut engine = Engine::new(paths.clone(), Settings::from(&crate::config::defaults()));
+        engine.full_scan(now);
+        engine.tasks.get_mut(&path_key(&path)).unwrap().runtime_activity_at = now;
+        assert!(engine.view(now).tasks.is_empty());
+        append(settings_event);
+        engine.poll_hot(now + 1);
+        assert!(engine.view(now + 1).tasks.is_empty());
+
+        append(serde_json::json!({"type":"event_msg","timestamp":current,"payload":{"type":"task_started","turn_id":"new"}}));
+        append(serde_json::json!({"type":"event_msg","timestamp":current,"payload":{"type":"token_count","rate_limits":{
+            "limit_id":"codex","primary":{"window_minutes":10080,"used_percent":5},"secondary":null
+        }}}));
+        engine.poll_hot(now + 2);
+        let view = engine.view(now + 2);
+        assert_eq!(view.tasks.len(), 1);
+        assert_eq!(view.tasks[0].status, "active");
+        assert_eq!(view.account.codex_weekly_remaining, Some(95.0));
+        assert_eq!(view.account.codex_five_hour_remaining, None);
+        let restored = codex::hydrate(&path, now + 2).unwrap();
+        assert_eq!(restored.allowance.weekly, Some(95.0));
+        assert_eq!(restored.allowance.five_hour, None);
+        drop(writer);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn discovery_retries_a_partially_written_session_header() {
@@ -1515,44 +1662,35 @@ mod account_tests {
     fn codex_account_uses_latest_windows_and_excludes_other_providers() {
         let task = || Task::new(String::new(), PathBuf::new(), Source::Codex, codex::DEFAULT_PROFILE, 1, FileStamp::default());
         let mut older = task();
-        older.five_hour = Some((80.0, 1000));
-        older.weekly = Some((70.0, 1000));
+        older.allowance = codex::Allowance { at: 1000, five_hour: Some(80.0), weekly: Some(70.0) };
         let mut newer = task();
-        newer.five_hour = Some((60.0, 2000));
-        newer.weekly = None;
+        newer.allowance = codex::Allowance { at: 2000, five_hour: Some(60.0), weekly: None };
         // A hidden/dismissed task still carries an account-level reading.
         newer.dismissed = true;
         let mut deepseek = task();
         deepseek.profile = codex::DEEPSEEK_PROFILE;
-        deepseek.five_hour = Some((1.0, 9000));
+        deepseek.allowance = codex::Allowance { at: 9000, five_hour: Some(1.0), weekly: None };
         let mut harness = task();
         harness.source = Source::Dsh;
-        harness.five_hour = Some((1.0, 9000));
+        harness.allowance = codex::Allowance { at: 9000, five_hour: Some(1.0), weekly: None };
         let mut custom = task();
         custom.profile = codex::DEFAULT_PROFILE;
         custom.provider = "deepseek".into();
-        custom.five_hour = Some((1.0, 9000));
+        custom.allowance = codex::Allowance { at: 9000, five_hour: Some(1.0), weekly: None };
         let tasks = [&older, &newer, &deepseek, &harness, &custom];
-        assert_eq!(codex_allowance(tasks.into_iter(), None), (Some(60.0), Some(70.0), Some(2000)));
+        assert_eq!(codex_allowance(tasks.into_iter(), None), (Some(60.0), None, Some(2000)));
 
         let official = allowance::Official { at: 3000, five_hour: None, weekly: Some(55.0) };
-        assert_eq!(codex_allowance(tasks.into_iter(), Some(&official)), (Some(60.0), Some(55.0), Some(3000)));
+        assert_eq!(codex_allowance(tasks.into_iter(), Some(&official)), (None, Some(55.0), Some(3000)));
         // A previous official poll must not pin later live usage or a reset.
         let stale = allowance::Official { at: 1500, five_hour: Some(100.0), weekly: Some(65.0) };
-        assert_eq!(codex_allowance(tasks.into_iter(), Some(&stale)), (Some(60.0), Some(65.0), Some(2000)));
+        assert_eq!(codex_allowance(tasks.into_iter(), Some(&stale)), (Some(60.0), None, Some(2000)));
         let mut reset = task();
-        reset.five_hour = Some((100.0, 4000));
-        reset.weekly = Some((100.0, 4000));
+        reset.allowance = codex::Allowance { at: 4000, five_hour: Some(100.0), weekly: Some(100.0) };
         assert_eq!(codex_allowance([&reset].into_iter(), Some(&official)), (Some(100.0), Some(100.0), Some(4000)));
         assert_eq!(codex_allowance(std::iter::empty(), Some(&official)), (None, Some(55.0), Some(3000)));
         assert_eq!(codex_allowance(std::iter::empty(), None), (None, None, None));
     }
-}
-
-fn apply_allowance(snapshot: &mut Snapshot, weekly: Option<(f64, i64)>, five: Option<(f64, i64)>) {
-    snapshot.weekly_remaining = weekly.map(|w| w.0);
-    snapshot.five_hour_remaining = five.map(|f| f.0);
-    snapshot.allowance_at = weekly.map(|w| w.1).max(five.map(|f| f.1));
 }
 
 fn apply_codex(task: &mut Task, record: codex::Record, now: i64, settings: &Settings, pricing: &pricing::Catalog, costs: &mut pricing::CostBook, seq: &mut u32) -> bool {
@@ -1561,24 +1699,33 @@ fn apply_codex(task: &mut Task, record: codex::Record, now: i64, settings: &Sett
             task.model = model;
             task.workspace = workspace;
         }
-        codex::Record::Started { turn_id } => {
+        codex::Record::Progress(at) => {
+            task.last_activity_at = task.last_activity_at.max(at.min(now));
+        }
+        codex::Record::Started { turn_id, at } => {
             task.active_turn = turn_id;
             task.turn_open = true;
             task.clear_pending();
             task.clear_terminal();
             task.dismissed = false;
-            task.last_usage_at = now;
+            task.last_activity_at = at.min(now);
             task.observed_activity = true;
+            if task.attention_reason == "completed" {
+                task.attention_reason = "";
+                task.attention_until = MIN;
+            }
         }
         codex::Record::Completed { turn_id, at, silent } => {
-            if silent {
-                // An internal/empty turn boundary: no completion cue.
-                task.clear_pending();
-                task.clear_terminal();
-                return true;
-            }
             if task.active_turn.is_empty() || task.active_turn == turn_id {
-                begin_completion(task, turn_id, at, now, settings, seq);
+                if silent {
+                    task.clear_pending();
+                    task.turn_open = false;
+                    task.terminal = "silent";
+                    task.terminal_at = at;
+                    task.exit_completed = true;
+                } else {
+                    begin_completion(task, turn_id, at, now, settings, seq);
+                }
             }
         }
         codex::Record::Aborted { at } => {
@@ -1590,30 +1737,20 @@ fn apply_codex(task: &mut Task, record: codex::Record, now: i64, settings: &Sett
             set_attention(task, "aborted", now, settings, seq);
         }
         codex::Record::Allowance(a) => {
-            if let Some(w) = a.weekly {
-                task.weekly = Some((w, a.at));
-            }
-            if let Some(f) = a.five_hour {
-                task.five_hour = Some((f, a.at));
-            }
+            task.observe_allowance(a);
             if let Some(snapshot) = task.snapshot.as_mut() {
-                apply_allowance(snapshot, task.weekly, task.five_hour);
+                task.allowance.apply(snapshot);
             }
         }
         codex::Record::Usage(usage) => {
-            if let Some(w) = usage.allowance.weekly {
-                task.weekly = Some((w, usage.allowance.at));
-            }
-            if let Some(f) = usage.allowance.five_hour {
-                task.five_hour = Some((f, usage.allowance.at));
-            }
+            task.observe_allowance(usage.allowance);
             let mut snapshot = usage.to_snapshot();
             snapshot.model = task.model.clone();
             snapshot.workspace = task.workspace.clone();
-            apply_allowance(&mut snapshot, task.weekly, task.five_hour);
+            task.allowance.apply(&mut snapshot);
             snapshot.cost_usd = costs.observe(&task.key, &snapshot, pricing);
             task.snapshot = Some(snapshot);
-            task.last_usage_at = now;
+            task.last_usage_at = usage.at.min(now);
             task.last_read_error_at = MIN;
             task.observed_activity = true;
             update_context_alert(task, now, settings, seq);
@@ -1666,17 +1803,12 @@ fn begin_completion(task: &mut Task, turn_id: String, at: i64, now: i64, setting
 }
 
 fn confirm_completion(task: &mut Task, now: i64, settings: &Settings, seq: &mut u32) -> bool {
-    if task.pending_due == MIN || task.pending_due > now {
+    if task.pending_due == MIN || task.pending_due > now || task.has_live_workers(now) {
         return false;
     }
     if !task.pending_turn.is_empty() && !task.active_turn.is_empty() && task.pending_turn != task.active_turn {
         task.clear_pending();
         return false;
-    }
-    let continuation = task.pending_at + settings.attention.completion_grace_seconds.max(2) * 1000;
-    if task.pending_at != MIN && task.runtime_activity_at > continuation {
-        task.clear_pending();
-        return true;
     }
     task.terminal = "completed";
     task.terminal_at = if task.pending_at == MIN { now } else { task.pending_at };
@@ -1731,7 +1863,7 @@ fn update_exit(task: &mut Task, now: i64, settings: &Settings, hold: bool) -> bo
         }
         return false;
     }
-    if hold
+    if hold || task.has_live_workers(now)
         || task.exit_completed
         || task.notice_active(now)
         || task.attention_until > now
@@ -1765,6 +1897,9 @@ fn status_of(task: &Task, paused: bool, now: i64, settings: &Settings) -> &'stat
     if paused {
         return "paused";
     }
+    if task.has_live_workers(now) {
+        return if task.waiting_since != MIN { "waiting" } else { "active" };
+    }
     if !task.terminal.is_empty() && task.terminal_at != MIN && !task.exit_completed {
         return task.terminal;
     }
@@ -1778,11 +1913,10 @@ fn status_of(task: &Task, paused: bool, now: i64, settings: &Settings) -> &'stat
             _ => "idle",
         };
     }
-    if task.runtime_activity_at != MIN && now - task.runtime_activity_at <= RUNTIME_FRESH_MS {
-        return "active";
-    }
     let turn_active_ms = if task.source == Source::Codex { RUNTIME_FRESH_MS } else { DSH_TURN_ACTIVE_MS };
-    if task.turn_open && now - task.activity_reference() <= turn_active_ms {
+    if (task.turn_open || (task.source == Source::Codex && task.last_activity_at != MIN))
+        && now - task.activity_reference() <= turn_active_ms
+    {
         return "active";
     }
     if task.last_read_error_at != MIN && (now - task.last_read_error_at) as f64 <= settings.error_hold_seconds * 1000.0 {
@@ -1806,6 +1940,9 @@ fn status_of(task: &Task, paused: bool, now: i64, settings: &Settings) -> &'stat
 fn is_visible(task: &Task, now: i64, settings: &Settings, source_enabled: bool) -> bool {
     if !task.identity_found || task.internal || task.dismissed || !source_enabled {
         return false;
+    }
+    if task.has_live_workers(now) {
+        return true;
     }
     if !task.terminal.is_empty() && task.terminal_at != MIN {
         return task.notice_active(now) || !task.exit_completed;

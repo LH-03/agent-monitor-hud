@@ -838,12 +838,11 @@ impl SettingsWindow {
         let a = &app.view.account;
         let updated = |at: Option<i64>| at.map(|t| format!(" · {}", loc.get("quotaUpdatedAt").replace("{0}", &time::local_hm(t)))).unwrap_or_default();
         let quota = |five: Option<f64>, week: Option<f64>, at: Option<i64>, empty: &str| {
-            if five.is_some() || week.is_some() {
-                let pct = |v: Option<f64>| v.map(crate::format::percent).unwrap_or_else(|| "--".into());
-                format!("5h {} · {} {}{}", pct(five), loc.get("quotaShortWeek"), pct(week), updated(at))
-            } else {
-                loc.get(empty).to_string()
-            }
+            let windows = [(loc.get("quotaShortFiveHour"), five), (loc.get("quotaShortWeek"), week)];
+            let labels: Vec<_> = windows.iter().filter_map(|(label, reading)| {
+                reading.map(|v| format!("{label} {}", crate::format::percent(v)))
+            }).collect();
+            if labels.is_empty() { loc.get(empty).to_string() } else { labels.join(" · ") + &updated(at) }
         };
         self.codex_quota = quota(a.codex_five_hour_remaining, a.codex_weekly_remaining, a.codex_at, "codexQuotaNone");
         self.antigravity_quota = quota(

@@ -111,21 +111,61 @@ pub fn read_identity(path: &Path) -> Identity {
     found
 }
 
+/// Inspect only the worker's last turn boundary. Treat an empty completion
+/// as closed too; the subagent doesn't have to write an answer for the HUD.
+pub(super) fn worker_turn(path: &Path, known_open: bool) -> std::io::Result<Option<bool>> {
+    let mut open = None;
+    let bound = if known_open { 512 * 1024 } else { 4 * 1024 * 1024 };
+    jsonl::read_tail_reverse(path, bound, 4096, |line| {
+        let prefix = &line[..line.len().min(512)];
+        if !contains(prefix, b"\"event_msg\"")
+            || ![b"\"task_started\"".as_slice(), b"\"task_complete\"", b"\"turn_aborted\""]
+                .iter().any(|kind| contains(prefix, kind))
+        {
+            return true;
+        }
+        let Ok(root) = serde_json::from_slice::<Value>(line) else { return true };
+        if str_of(&root, "type") != "event_msg" {
+            return true;
+        }
+        open = match str_of(&root["payload"], "type") {
+            "task_started" => Some(true),
+            "task_complete" | "turn_aborted" => Some(false),
+            _ => None,
+        };
+        open.is_none()
+    })?;
+    Ok(open)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Record {
     Context { model: String, workspace: String },
-    Started { turn_id: String },
+    Started { turn_id: String, at: i64 },
+    Progress(i64),
     Completed { turn_id: String, at: i64, silent: bool },
     Aborted { at: i64 },
     Usage(Box<Usage>),
     Allowance(Allowance),
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Allowance {
     pub at: i64,
     pub weekly: Option<f64>,
     pub five_hour: Option<f64>,
+}
+
+impl Allowance {
+    pub fn available(&self) -> bool {
+        self.weekly.is_some() || self.five_hour.is_some()
+    }
+
+    pub fn apply(&self, snapshot: &mut Snapshot) {
+        snapshot.weekly_remaining = self.weekly;
+        snapshot.five_hour_remaining = self.five_hour;
+        snapshot.allowance_at = self.available().then_some(self.at);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -238,6 +278,8 @@ pub fn parse_record(line: &[u8], now: i64) -> Option<Record> {
     let is_event = contains(prefix, b"\"event_msg\"")
         && (contains(prefix, b"\"task_started\"")
             || contains(prefix, b"\"task_complete\"")
+            || contains(prefix, b"\"item_completed\"")
+            || contains(prefix, b"\"user_message\"")
             || contains(prefix, b"\"turn_aborted\"")
             || contains(prefix, b"\"token_count\""));
     if !is_context && !is_event {
@@ -257,7 +299,11 @@ pub fn parse_record(line: &[u8], now: i64) -> Option<Record> {
     }
     let event = str_of(payload, "type");
     match event {
-        "task_started" => Some(Record::Started { turn_id: str_of(payload, "turn_id").to_string() }),
+        "task_started" => Some(Record::Started {
+            turn_id: str_of(payload, "turn_id").to_string(),
+            at: timestamp(&root).unwrap_or(now),
+        }),
+        "item_completed" | "user_message" => timestamp(&root).map(Record::Progress),
         "task_complete" => Some(Record::Completed {
             turn_id: str_of(payload, "turn_id").to_string(),
             at: timestamp(&root).unwrap_or(now),
@@ -268,7 +314,7 @@ pub fn parse_record(line: &[u8], now: i64) -> Option<Record> {
             // A malformed timestamp must not drop otherwise valid accounting.
             let at = timestamp(&root).unwrap_or(now);
             let allowance = parse_allowance(payload, at);
-            let has_allowance = allowance.weekly.is_some() || allowance.five_hour.is_some();
+            let has_allowance = allowance.available();
             let info = payload.get("info").filter(|v| v.is_object());
             let last = info.and_then(|i| i.get("last_token_usage")).filter(|v| v.is_object());
             let total = info.and_then(|i| i.get("total_token_usage")).filter(|v| v.is_object());
@@ -309,8 +355,8 @@ pub struct Hydration {
     /// `(status, at)` of the most recent visible lifecycle event when it ended a turn.
     pub terminal: Option<(&'static str, i64)>,
     pub turn_open: bool,
-    pub weekly: Option<(f64, i64)>,
-    pub five_hour: Option<(f64, i64)>,
+    pub allowance: Allowance,
+    pub last_activity_at: Option<i64>,
     pub length: u64,
 }
 
@@ -320,13 +366,17 @@ pub fn hydrate(path: &Path, now: i64) -> std::io::Result<Hydration> {
     h.length = jsonl::read_tail_reverse(path, 32 * 1024 * 1024, 8192, |line| {
         let Some(record) = parse_record(line, now) else { return true };
         match &record {
-            Record::Started { .. } if !lifecycle_seen => {
+            Record::Started { at, .. } if !lifecycle_seen => {
                 lifecycle_seen = true;
+                h.last_activity_at.get_or_insert(*at);
                 h.turn_open = true;
             }
-            Record::Completed { at, silent: false, .. } if !lifecycle_seen => {
+            Record::Progress(at) => {
+                h.last_activity_at.get_or_insert(*at);
+            }
+            Record::Completed { at, silent, .. } if !lifecycle_seen => {
                 lifecycle_seen = true;
-                h.terminal = Some(("completed", *at));
+                h.terminal = Some((if *silent { "silent" } else { "completed" }, *at));
             }
             Record::Aborted { at } if !lifecycle_seen => {
                 lifecycle_seen = true;
@@ -341,27 +391,17 @@ pub fn hydrate(path: &Path, now: i64) -> std::io::Result<Hydration> {
                 }
             }
             Record::Usage(usage) => {
-                if h.weekly.is_none() {
-                    h.weekly = usage.allowance.weekly.map(|v| (v, usage.allowance.at));
-                }
-                if h.five_hour.is_none() {
-                    h.five_hour = usage.allowance.five_hour.map(|v| (v, usage.allowance.at));
+                if !h.allowance.available() && usage.allowance.available() {
+                    h.allowance = usage.allowance;
                 }
                 if h.usage.is_none() {
                     h.usage = Some((**usage).clone());
                 }
             }
-            Record::Allowance(a) => {
-                if h.weekly.is_none() {
-                    h.weekly = a.weekly.map(|v| (v, a.at));
-                }
-                if h.five_hour.is_none() {
-                    h.five_hour = a.five_hour.map(|v| (v, a.at));
-                }
-            }
+            Record::Allowance(a) if !h.allowance.available() => h.allowance = *a,
             _ => {}
         }
-        !(lifecycle_seen && h.usage.is_some() && h.weekly.is_some() && h.five_hour.is_some()
+        !(lifecycle_seen && h.usage.is_some() && h.allowance.available()
             && !h.model.is_empty() && !h.workspace.is_empty())
     })?;
     Ok(h)

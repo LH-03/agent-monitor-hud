@@ -667,7 +667,12 @@ fn quota_items(c: &Ctx, d: &crate::model::Snapshot, agy: Option<&crate::engine::
     let compact = s.main.quota_style == "compact";
     let mut items = Vec::new();
     for source in quota_sources(c, d, agy, tasks) {
-        let windows: Vec<&(String, String, Option<f64>, bool)> = source.windows.iter().filter(|w| w.3 && (!hide || w.2.is_some())).collect();
+        // A missing window in a measured plan is unavailable, even when
+        // placeholders are requested for accounts with no readings yet.
+        let measured = source.windows.iter().any(|w| w.2.is_some());
+        let windows: Vec<_> = source.windows.iter()
+            .filter(|w| w.3 && (w.2.is_some() || (!hide && !measured)))
+            .collect();
         let balance = source.balance.as_ref().filter(|b| b.1);
         if windows.is_empty() && balance.is_none() {
             continue;
@@ -1406,6 +1411,11 @@ mod quota_tests {
         assert_eq!(text(&quota_items(&c, &snapshot, None, &tasks)[0]), ["5h", "75%"]);
         snapshot.five_hour_remaining = None;
         assert_eq!(quota_items(&c, &snapshot, None, &tasks).len(), 1);
+        snapshot.weekly_remaining = Some(95.0);
+        let mut weekly_settings = settings.clone();
+        weekly_settings.main.hide_empty = false;
+        let weekly_ctx = Ctx { s: &weekly_settings, ..c };
+        assert_eq!(text(&quota_items(&weekly_ctx, &snapshot, None, &tasks)[0]), ["周", "95%"]);
         doc["mainBubble"]["quotaStyle"] = serde_json::json!("chips");
         let settings = Settings::from(&doc);
         let c = Ctx { s: &settings, loc: &catalog.zh, sloc: &catalog.zh, zh: &catalog.zh, en: &catalog.en, now: 1000, image_available: false };

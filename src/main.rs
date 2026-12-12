@@ -94,7 +94,7 @@ fn dump_file(path: &str) -> i32 {
     let _ = writeln!(out, "identity found={} session={} client={:?} provider={:?} workspace={:?}", identity.found, identity.session_id, identity.client, identity.provider, identity.workspace);
     match engine::codex::hydrate(path, now) {
         Ok(h) => {
-            let _ = writeln!(out, "model={:?} workspace={:?} turn_open={} terminal={:?} weekly={:?} five_hour={:?}", h.model, h.workspace, h.turn_open, h.terminal.map(|(s, at)| (s, util::time::local_iso(at))), h.weekly, h.five_hour);
+            let _ = writeln!(out, "model={:?} workspace={:?} turn_open={} terminal={:?} weekly={:?} five_hour={:?}", h.model, h.workspace, h.turn_open, h.terminal.map(|(s, at)| (s, util::time::local_iso(at))), h.allowance.weekly, h.allowance.five_hour);
             if let Some(usage) = &h.usage {
                 let s = usage.to_snapshot();
                 let _ = writeln!(out, "usage input={} cached={} uncached={} output={} reasoning={} call={} task={} ctx={:.1}% window={} ok={}", s.input, s.cached, s.uncached, s.output, s.reasoning, s.call_total, s.task_total, s.context_percent, s.context_window, s.accounting_ok());

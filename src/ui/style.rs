@@ -32,7 +32,14 @@ pub fn role_opacity(role: Role, s: &Settings, status: &str, attention: bool) -> 
 
 /// `BrushFactory.Create`.
 pub fn color(value: &str, fallback: &str, role: Role, s: &Settings, status: &str, attention: bool) -> Color {
-    let c = color_or(value, fallback);
+    let mut c = color_or(value, fallback);
+    // Nudge small secondary labels toward the theme foreground on
+    // translucent surfaces without changing their opacity curve.
+    if role == Role::Secondary && c.a > 0 {
+        let ink = color_or(&s.foreground, "#FF111827");
+        let amount = 0.075 + 0.17 * (1.0 - s.opacity as f32).clamp(0.0, 1.0);
+        c = c.mix(ink, amount).with_alpha(c.a);
+    }
     if role == Role::Background { return background_color(c, s, status, attention); }
     if s.transparency_mode == "uniform" {
         return c; // The layered window applies uniform opacity once.
@@ -141,8 +148,7 @@ pub struct EffectProfile {
     pub flow_shoulder_alpha: u8,
 }
 
-/// `SurfaceEffects.Create`: adapts glow color/strength to dark or light shells.
-pub fn effect_profile(s: &Settings, effect_color: &str, base_opacity: f64, base_blur: f64) -> EffectProfile {
+pub fn dark(s: &Settings) -> bool {
     let fg = luminance(color_or(&s.foreground, "#FFFFFFFF"));
     let surface_lum = match s.theme.surface.as_str() {
         "gradient" => {
@@ -153,7 +159,12 @@ pub fn effect_profile(s: &Settings, effect_color: &str, base_opacity: f64, base_
         "image" => 1.0 - fg,
         _ => luminance(color_or(&s.background, "#EAFFFFFF")),
     };
-    let dark = surface_lum < 0.46;
+    surface_lum < 0.36
+}
+
+/// Adapt glow color/strength to dark or light shells.
+pub fn effect_profile(s: &Settings, effect_color: &str, base_opacity: f64, base_blur: f64) -> EffectProfile {
+    let dark = dark(s);
     let c = color_or(effect_color, "#FF0A84FF");
     let target = if dark { 255.0 } else { 0.0 };
     let mix = if dark { 0.22 } else { 0.18 };

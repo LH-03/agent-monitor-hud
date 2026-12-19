@@ -264,7 +264,8 @@ fn disclosure_row(ui: &Ui, b: &mut Builder, key: ExpanderKey, label: &str, desc:
 // --------------------------------------------------------------------- frame
 
 pub fn sidebar(ui: &Ui, b: &mut Builder, status: &str, status_tip: &str) -> El {
-    let mut nav = El::vstack().m(Th::new(0.0, 14.0, 0.0, 0.0));
+    let mut nav = El::vstack().m(Th::new(0.0, 14.0, 0.0, 0.0))
+        .finish(crate::ui::finish::Finish::Navigation(ui.tab));
     for (i, key) in NAV_KEYS.iter().enumerate() {
         let id = b.add(Control::Nav(i));
         nav.push(nav_item(id, NAV_ICONS[i], ui.t(key), ui.tab == i));

@@ -18,8 +18,10 @@ pub struct Surface {
     dib: HBITMAP,
     old: HGDIOBJ,
     px: (i32, i32),
+    buffer_size: (i32, i32),
     target: ID2D1DCRenderTarget,
     pub painter: Painter,
+    pub animate: bool,
     pub scale: f32,
     pub root: Option<El>,
     /// Content size in DIPs from the last layout.
@@ -33,6 +35,8 @@ pub struct Surface {
     compact: Option<bool>,
     transition: Option<super::morph::Transition>,
     visual_pos: (i32, i32),
+    content_origin: (f32, f32),
+    arrival: Option<(std::time::Instant, f32)>,
 }
 
 impl Surface {
@@ -70,8 +74,10 @@ impl Surface {
                 dib: HBITMAP::default(),
                 old: HGDIOBJ::default(),
                 px: (0, 0),
+                buffer_size: (0, 0),
                 target,
                 painter,
+                animate: false,
                 scale,
                 root: None,
                 size: (0.0, 0.0),
@@ -82,6 +88,8 @@ impl Surface {
                 compact: None,
                 transition: None,
                 visual_pos: (0, 0),
+                content_origin: (0.0, 0.0),
+                arrival: None,
             })
         }
     }
@@ -102,9 +110,13 @@ impl Surface {
 
     pub fn set_root_quiet(&mut self, gfx: &Gfx, root: El, max: (f32, f32), compact: bool, animated: bool) {
         use super::morph::{self, Frame, Transition};
+        self.animate = animated;
         let changed = self.compact.replace(compact).is_some_and(|old| old != compact);
         if !animated { self.transition = None; }
-        if changed && animated && self.visible {
+        let reveal = if !changed && animated && self.visible {
+            self.root.as_ref().and_then(|old| super::disclosure::change(old, &root, self.transition.as_ref()))
+        } else { None };
+        if (changed || reveal.is_some()) && animated && self.visible {
             let old_frame = Frame { size: self.size, pos: (self.pos.0 as f32, self.pos.1 as f32) };
             if let Some(old) = self.root.take() {
                 let (from, from_radius, old, scene_frame, old_alpha) = match self.transition.take() {
@@ -114,8 +126,10 @@ impl Surface {
                         let t = previous.progress;
                         let from = previous.visible;
                         let r = previous.from_radius + (morph::radius(&old) - previous.from_radius) * morph::ease(t);
-                        let (a, b) = morph::weights(t);
-                        if a * previous.old_alpha > b {
+                        let (a, b) = morph::weights(t, previous.old_frame.size.0 < old_frame.size.0);
+                        if reveal.is_some() || previous.reveal.is_some() {
+                            (from, r, old, old_frame, 1.0)
+                        } else if a * previous.old_alpha > b {
                             (from, r, previous.old, previous.old_frame, a * previous.old_alpha)
                         } else { (from, r, old, old_frame, b) }
                     }
@@ -124,14 +138,27 @@ impl Surface {
                 self.transition = Some(Transition {
                     old, old_frame: scene_frame, from, from_radius, old_alpha,
                     started: None, visible: from, progress: 0.0,
-                    duration: if compact { 280.0 } else { 320.0 },
+                    duration: reveal.map(|r| r.duration()).unwrap_or(if compact { 280.0 } else { 320.0 }),
+                    reveal,
                 });
             }
         }
         self.set_root(gfx, root, max);
     }
 
-    pub fn transitioning(&self) -> bool { self.transition.is_some() }
+    pub fn transitioning(&self) -> bool { self.transition.is_some() || self.painter.motion.moving() }
+
+    pub(super) fn hit(&self, x: f32, y: f32) -> Option<(u32, Option<String>, bool, super::layout::Rect)> {
+        let root = self.root.as_ref()?;
+        if let Some(t) = &self.transition {
+            if t.reveal.is_some() {
+                return super::disclosure::hit(t, root, x - self.content_origin.0, y - self.content_origin.1);
+            }
+            // Ignore invisible controls while the quiet indicator morphs.
+            if t.progress < 0.65 { return None; }
+        }
+        super::layout::hit(root, x, y)
+    }
 
     /// Lays out `root` into a fixed DIP size (resizable windows).
     pub fn set_root_fixed(&mut self, gfx: &Gfx, mut root: El, size: (f32, f32)) {
@@ -152,19 +179,24 @@ impl Surface {
     }
 
     fn ensure_buffer(&mut self, w: i32, h: i32) -> bool {
-        if self.px == (w, h) && !self.dib.is_invalid() {
+        // BindDC can draw a subrectangle of a larger DIB. Allocate once at
+        // the larger endpoint, then shrink on settle instead of every frame.
+        let capacity = if let Some(t) = &self.transition {
+            let end = self.px_size();
+            (w.max(end.0).max((t.from.size.0 * self.scale).ceil() as i32),
+             h.max(end.1).max((t.from.size.1 * self.scale).ceil() as i32))
+        } else { (w, h) };
+        if !self.dib.is_invalid() && (self.buffer_size == capacity ||
+            (self.transition.is_some() && self.buffer_size.0 >= capacity.0 && self.buffer_size.1 >= capacity.1)) {
+            self.px = (w, h);
             return true;
         }
         unsafe {
-            if !self.dib.is_invalid() {
-                SelectObject(self.mem_dc, self.old);
-                let _ = DeleteObject(self.dib.into());
-            }
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
+                    biWidth: capacity.0,
+                    biHeight: -capacity.1,
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -174,8 +206,14 @@ impl Surface {
             };
             let mut bits = std::ptr::null_mut();
             let Ok(dib) = CreateDIBSection(Some(self.mem_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0) else { return false };
+            let previous = SelectObject(self.mem_dc, dib.into());
+            if self.dib.is_invalid() {
+                self.old = previous;
+            } else {
+                let _ = DeleteObject(self.dib.into());
+            }
             self.dib = dib;
-            self.old = SelectObject(self.mem_dc, dib.into());
+            self.buffer_size = capacity;
             self.px = (w, h);
         }
         true
@@ -187,12 +225,38 @@ impl Surface {
     }
 
     fn render_at(&mut self, gfx: &Gfx, state: &DrawState, now: std::time::Instant) {
+        self.painter.motion.begin(now, self.animate);
         let Some(root) = self.root.take() else { return };
         let target = super::morph::Frame { size: self.size, pos: (self.pos.0 as f32, self.pos.1 as f32) };
         let frame = self.transition.as_mut().map(|t| t.advance(target, now)).unwrap_or(target);
         if self.transition.as_ref().is_some_and(|t| t.progress >= 1.0) { self.transition = None; }
-        self.visual_pos = (frame.pos.0.round() as i32, frame.pos.1.round() as i32);
-        let (w, h) = ((frame.size.0 * self.scale).ceil().max(1.0) as i32, (frame.size.1 * self.scale).ceil().max(1.0) as i32);
+        let mut left = frame.pos.0.round() as i32;
+        let mut top = frame.pos.1.round() as i32;
+        let mut w = (frame.size.0 * self.scale).ceil().max(1.0) as i32;
+        let mut h = (frame.size.1 * self.scale).ceil().max(1.0) as i32;
+        self.content_origin = (0.0, 0.0);
+        if let Some(t) = &self.transition && t.reveal.is_some() {
+            // A right/bottom anchored window used to move its client origin
+            // between pointer-down and release. Keep the origin fixed on each
+            // moving axis and animate the transparent DIB contents instead.
+            // Bound it to a size change, never a move between monitors.
+            let axis = |before: f32, after: f32, extent: f32, dest: f32, pos: &mut i32, size: &mut i32| {
+                if before == after || (before - after).abs() > (extent - dest).abs() * self.scale + 2.0 {
+                    return 0.0;
+                }
+                let lo = before.min(after).round() as i32;
+                let hi = (before + (extent * self.scale).ceil()).max(after + (dest * self.scale).ceil()).round() as i32;
+                let offset = *pos - lo;
+                if offset < 0 || offset + *size > hi - lo + 1 { return 0.0; }
+                *pos = lo;
+                *size = hi - lo;
+                offset as f32 / self.scale
+            };
+            let old = t.old_frame;
+            self.content_origin.0 = axis(old.pos.0, target.pos.0, old.size.0, target.size.0, &mut left, &mut w);
+            self.content_origin.1 = axis(old.pos.1, target.pos.1, old.size.1, target.size.1, &mut top, &mut h);
+        }
+        self.visual_pos = (left, top);
         if !self.ensure_buffer(w, h) {
             self.root = Some(root);
             return;
@@ -207,7 +271,16 @@ impl Surface {
                 self.target.SetDpi(96.0 * self.scale, 96.0 * self.scale);
                 self.target.BeginDraw();
                 self.target.Clear(Some(&super::color::Color::argb(0, 0, 0, 0).d2d(1.0)));
-                if let Some(t) = &self.transition {
+                if let Some(t) = &self.transition && t.reveal.is_some() {
+                    let identity = windows_numerics::Matrix3x2::identity();
+                    self.target.SetTransform(&windows_numerics::Matrix3x2 {
+                        M31: self.content_origin.0, M32: self.content_origin.1, ..identity
+                    });
+                    if !super::disclosure::draw(&mut self.painter, gfx, t, &root, state) {
+                        self.painter.draw(&root, gfx, state);
+                    }
+                    self.target.SetTransform(&identity);
+                } else if let Some(t) = &self.transition {
                     let offset = |pos: (f32, f32)| ((pos.0 - frame.pos.0) / self.scale, (pos.1 - frame.pos.1) / self.scale);
                     super::morph::draw(&mut self.painter, gfx, &t.old, &root, frame.size, offset(t.old_frame.pos), offset(target.pos), t.progress, t.from_radius, t.old_alpha, state);
                 } else { self.painter.draw(&root, gfx, state); }
@@ -223,14 +296,41 @@ impl Surface {
         self.present();
     }
 
+    /// Compose a newly opened window from the existing DIB. This path does
+    /// not rerun text layout or redraw the scene as the window settles.
+    pub fn arrive(&mut self, travel: f32) {
+        self.arrival = self.animate.then(|| (std::time::Instant::now(), travel));
+    }
+
+    pub fn arriving(&self) -> bool { self.arrival.is_some() }
+
+    pub fn advance_arrival(&mut self) {
+        if self.arriving() { self.present(); }
+    }
+
     pub fn present(&mut self) {
         let (w, h) = self.px;
+        let (mut x, mut y) = self.pos;
+        let mut opacity = self.alpha;
+        if self.transition.is_some() {
+            (x, y) = self.visual_pos;
+            self.arrival = None;
+        } else if let Some((start, travel)) = self.arrival {
+            let t = start.elapsed().as_secs_f32() / if travel == 0.0 { 0.145 } else { 0.225 };
+            if !self.animate || t >= 1.0 {
+                self.arrival = None;
+            } else {
+                let remaining = 1.0 - super::morph::ease(t);
+                y += (self.scale * travel * remaining).round() as i32;
+                opacity = (opacity as f32 * (1.0 - 0.72 * remaining)).round() as u8;
+            }
+        }
         unsafe {
             let screen = GetDC(None);
-            let pos = if self.transition.is_some() { POINT { x: self.visual_pos.0, y: self.visual_pos.1 } } else { POINT { x: self.pos.0, y: self.pos.1 } };
+            let pos = POINT { x, y };
             let size = SIZE { cx: w, cy: h };
             let src = POINT { x: 0, y: 0 };
-            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: self.alpha, AlphaFormat: AC_SRC_ALPHA as u8 };
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: opacity, AlphaFormat: AC_SRC_ALPHA as u8 };
             if let Err(error) = UpdateLayeredWindow(self.hwnd, Some(screen), Some(&pos), Some(&size), Some(self.mem_dc), Some(&src), Default::default(), Some(&blend), ULW_ALPHA) {
                 crate::util::log::write(format!("UpdateLayeredWindow failed: {error} size={w}x{h}"));
             }
@@ -245,6 +345,9 @@ impl Surface {
     }
 
     pub fn hide(&mut self) {
+        self.painter.motion.clear();
+        self.arrival = None;
+        self.transition = None;
         if self.visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -299,6 +402,71 @@ mod tests {
 
     unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+
+    #[test]
+    fn disclosure_keeps_the_anchor_toggle_and_back_buffer_during_a_reversal() {
+        use crate::config::{self, Settings};
+        use crate::ui::{layout, preview};
+        use std::time::{Duration, Instant};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: w!("AgentMonitorHUD.DisclosureTest"), ..Default::default() });
+        }
+        let gfx = Gfx::new().unwrap();
+        let loc = crate::locale::Catalog::load(std::path::Path::new("nonexistent-preview-locales"));
+        let settings = Settings::from(&config::defaults());
+        let ctx = hud::Ctx { s: &settings, loc: &loc.zh, sloc: &loc.zh, zh: &loc.zh, en: &loc.en, now: 1000, image_available: false };
+        let tasks: Vec<_> = (1..=4).map(|i| preview::synthetic(i, 1000)).collect();
+        let view = crate::engine::View { display: tasks[0].snapshot.clone(), tasks, overall_status:"active", ..Default::default() };
+        let scene = |list_visible| hud::build_main(&ctx, &hud::MainModel {
+            view: &view, detached: &Default::default(), list_visible, quiet: false, overall: "active", show_grip: false, spread: (0.0, 0.0)
+        }, &mut Default::default());
+        let state = DrawState { hovered: 0, pressed: 0, fx: &|_| None, custom: &|_, _, _| {} };
+        let start = Instant::now();
+        for dpi in [1.0, 1.5, 2.0] {
+            let mut win = Surface::create(&gfx, w!("AgentMonitorHUD.DisclosureTest"), "", WS_EX_TOOLWINDOW, None).unwrap();
+            win.scale = dpi;
+            let set = |win: &mut Surface, open, animate| {
+                win.set_root_quiet(&gfx, scene(open), (1250.0, 600.0), false, animate);
+                let size = win.px_size();
+                win.pos = (2400 - size.0, 1300 - size.1);
+            };
+            set(&mut win, false, true);
+            win.render_at(&gfx, &state, start);
+            let small = win.px;
+            win.visible = true; // Hidden test HWND, with transitions enabled.
+            set(&mut win, true, true);
+            win.render_at(&gfx, &state, start);
+            let dib = win.dib;
+            win.render_at(&gfx, &state, start + Duration::from_millis(72));
+            assert_eq!(win.dib, dib);
+            let middle = win.px;
+            let drawn = win.transition.as_ref().unwrap().visible;
+            assert!(drawn.size.1 * dpi > small.1 as f32 && drawn.size.1 < win.size.1);
+            // Hiding the task count can make a short list narrower than
+            // the summary. The window uses the enclosing rectangle either way.
+            let expected = (2400 - win.px_size().0.max(small.0), 1300 - win.px_size().1.max(small.1));
+            assert_eq!(win.visual_pos, expected, "stable client origin on expansion");
+            assert!((win.visual_pos.0 + middle.0 - 2400).abs() <= 1);
+            assert!((win.visual_pos.1 + middle.1 - 1300).abs() <= 1);
+            let target = layout::find(win.root.as_ref().unwrap(), hud::ID_TOGGLE).unwrap().rect;
+            let x = target.cx() + (middle.0 - win.px_size().0) as f32 / dpi;
+            assert_eq!(win.hit(x, target.cy() + win.content_origin.1).unwrap().0, hud::ID_TOGGLE);
+            set(&mut win, false, true);
+            win.render_at(&gfx, &state, start + Duration::from_secs(1));
+            assert_eq!(win.px, middle);
+            assert_eq!(win.transition.as_ref().unwrap().visible.size, drawn.size);
+            win.render_at(&gfx, &state, start + Duration::from_secs(2));
+            assert_eq!(win.px, small);
+            assert_eq!(win.buffer_size, small);
+            assert!(!win.transitioning());
+            set(&mut win, true, false);
+            win.render_at(&gfx, &state, start + Duration::from_secs(3));
+            assert!(!win.transitioning());
+            let action = layout::find(win.root.as_ref().unwrap(), hud::ROW_BASE + hud::ROW_ACTION).unwrap().rect;
+            assert_eq!(win.hit(action.cx(), action.cy()).unwrap().0, hud::ROW_BASE + hud::ROW_ACTION);
+        }
     }
 
     #[test]

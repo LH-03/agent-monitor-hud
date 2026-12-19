@@ -38,6 +38,7 @@ const TIMER_CARET: usize = 21;
 const TIMER_TIP: usize = 22;
 const TIMER_SAVE: usize = 23;
 const TIMER_SAMPLE: usize = 24;
+const TIMER_MOTION: usize = 25;
 const CUSTOM_ROOT: u32 = 1;
 const CUSTOM_VIEWPORT: u32 = 2;
 const CUSTOM_SAMPLE: u32 = 3;
@@ -95,6 +96,7 @@ pub struct SettingsWindow {
     caret_on: bool,
     scroll_hot: bool,
     save_pending: bool,
+    motion_timer: bool,
     themes: Vec<Theme>,
     /// Last four characters of the stored DeepSeek key.
     key_hint: Option<String>,
@@ -210,6 +212,7 @@ pub fn open(app: &mut App) {
         caret_on: true,
         scroll_hot: false,
         save_pending: false,
+        motion_timer: false,
         themes: themes::load_all(&app.paths.user_themes_dir()),
         key_hint: crate::secrets::deepseek_key_hint(&app.paths),
         balance_status: String::new(),
@@ -394,7 +397,7 @@ impl SettingsWindow {
 
     fn replay_sample(&mut self) {
         self.sample_started = time::now_ms();
-        unsafe { SetTimer(Some(self.surface.hwnd), TIMER_SAMPLE, 33, None); }
+        unsafe { SetTimer(Some(self.surface.hwnd), TIMER_SAMPLE, crate::ui::motion::FRAME_MS, None); }
     }
 
     fn sample_for_path(&mut self, path: &[&str]) {
@@ -668,6 +671,10 @@ impl SettingsWindow {
         match control {
             Control::Nav(i) => {
                 self.set_focus(app, None);
+                if self.tab != i {
+                    // Page controls reuse numeric IDs.
+                    self.surface.painter.motion.change_page();
+                }
                 self.tab = i;
                 self.sample_kind = match i { 3 => 1, 4 => 2, _ => 0 };
                 self.sample_open = (1..=4).contains(&i);
@@ -1019,7 +1026,22 @@ impl SettingsWindow {
         let custom = |p: &mut Painter, id: u32, rect: Rect| draw_custom(p, id, rect, &pc);
         let fx = |_: u64| None;
         let state = DrawState { hovered: self.hovered, pressed: self.pressed, fx: &fx, custom: &custom };
+        self.surface.animate = app.transitions_enabled();
+        if !self.surface.visible { self.surface.arrive(0.0); }
         self.surface.render(&app.gfx, &state);
+        self.update_motion_timer();
+    }
+
+    fn update_motion_timer(&mut self) {
+        let active = self.surface.transitioning() || self.surface.arriving() || self.tip.arriving()
+            || self.popup.as_ref().is_some_and(|p| p.surface.arriving());
+        if active != self.motion_timer {
+            unsafe {
+                if active { SetTimer(Some(self.surface.hwnd), TIMER_MOTION, crate::ui::motion::FRAME_MS, None); }
+                else { let _ = KillTimer(Some(self.surface.hwnd), TIMER_MOTION); }
+            }
+            self.motion_timer = active;
+        }
     }
 
     fn render_popup(&mut self, app: &App) {
@@ -1079,9 +1101,12 @@ impl SettingsWindow {
         };
         let fx = |_: u64| None;
         let state = DrawState { hovered: 0, pressed: 0, fx: &fx, custom: &custom };
+        popup.surface.animate = app.transitions_enabled();
+        if !popup.surface.visible { popup.surface.arrive(0.0); }
         popup.surface.render(&app.gfx, &state);
         popup.surface.show(false);
         popup.surface.set_topmost(true);
+        self.update_motion_timer();
     }
 
     // ----------------------------------------------------------------- input
@@ -1110,6 +1135,15 @@ impl SettingsWindow {
                         self.caret_on = !self.caret_on;
                         self.paint(app);
                         if self.picker.is_some() { self.render(app); }
+                    }
+                    TIMER_MOTION => {
+                        self.tip.advance_arrival();
+                        if let Some(popup) = &mut self.popup { popup.surface.advance_arrival(); }
+                        if self.surface.transitioning() { self.paint(app); }
+                        else {
+                            self.surface.advance_arrival();
+                            self.update_motion_timer();
+                        }
                     }
                     TIMER_TIP => self.show_tip(app),
                     TIMER_SAVE => {
@@ -1253,8 +1287,10 @@ impl SettingsWindow {
                 Some(LRESULT(0))
             }
             WM_CAPTURECHANGED => {
-                if self.drag.is_some() && lp.0 != hwnd.0 as isize {
+                if lp.0 != hwnd.0 as isize && (self.drag.is_some() || self.pressed != 0) {
                     self.drag = None;
+                    self.pressed = 0;
+                    self.paint(app);
                 }
                 None
             }
@@ -1610,8 +1646,11 @@ impl SettingsWindow {
         };
         let fx = |_: u64| None;
         let state = DrawState { hovered: 0, pressed: 0, fx: &fx, custom: &custom };
+        self.tip.animate = app.transitions_enabled();
+        self.tip.arrive(0.0);
         self.tip.render(&app.gfx, &state);
         self.tip.show(false);
+        self.update_motion_timer();
         self.tip.set_topmost(true);
         self.tip_text = text;
     }
@@ -1875,7 +1914,8 @@ pub(super) fn slider_fraction_at(rect: Rect, x: f32) -> f32 {
 
 /// A refined slider: hairline rounded track, accent fill up to the value and
 /// a round white knob with a soft shadow.
-pub(super) fn draw_slider(p: &mut Painter, rect: Rect, fraction: f32, hovered: bool, dragging: bool) {
+pub(super) fn draw_slider(p: &mut Painter, rect: Rect, fraction: f32, id: u32, hovered: bool, dragging: bool) {
+    let feedback = p.motion.feedback(id, hovered, dragging);
     let track = Rect { x: rect.x + KNOB / 2.0 - 2.0, y: rect.cy() - 2.0, w: rect.w - KNOB + 4.0, h: 4.0 };
     if let Some(rail) = p.paint_brush(&widgets::c("#1F000000"), track) {
         p.fill_round(track, 2.0, &rail);
@@ -1885,14 +1925,22 @@ pub(super) fn draw_slider(p: &mut Painter, rect: Rect, fraction: f32, hovered: b
     if let Some(fill) = p.paint_brush(&widgets::c(widgets::BLUE), filled) {
         p.fill_round(filled, 2.0, &fill);
     }
-    let size = if dragging { KNOB + 2.0 } else { KNOB };
+    let hot = feedback.hover;
+    let size = KNOB + hot * 0.7 + feedback.press * 1.7;
     let knob = Rect { x: cx - size / 2.0, y: rect.cy() - size / 2.0, w: size, h: size };
-    p.drop_shadow(knob, size / 2.0, Color::argb(0xFF, 0, 0, 0), 3.0, if hovered || dragging { 0.34 } else { 0.24 }, 1.0);
+    let pad = 3.0 * feedback.press.max(0.0) + 1.4 * hot;
+    if pad > 0.0 {
+        let ring = knob.deflate(Th::all(-pad));
+        let tint = Paint::Solid(Color::argb((34.0 * hot) as u8, 10, 132, 255));
+        if let Some(brush) = p.paint_brush(&tint, ring) { p.fill_round(ring, ring.h * 0.5, &brush); }
+    }
+    let seat = Rect { x: cx - KNOB * 0.5, y: rect.cy() - KNOB * 0.5, w: KNOB, h: KNOB };
+    p.drop_shadow(seat, KNOB * 0.5, Color::argb(255, 0, 0, 0), 3.8, 0.24 + hot * 0.095, 1.2);
     if let Some(fill) = p.paint_brush(&widgets::c("#FFFFFFFF"), knob) {
         p.fill_round(knob, size / 2.0, &fill);
     }
-    let ring = if hovered || dragging { "#400A84FF" } else { "#1F000000" };
-    if let Some(stroke) = p.paint_brush(&widgets::c(ring), knob) {
+    let ring = Color::argb(31, 0, 0, 0).mix(Color::argb(85, 10, 132, 255), hot);
+    if let Some(stroke) = p.paint_brush(&Paint::Solid(ring), knob) {
         p.stroke_round(Rect { x: knob.x + 0.5, y: knob.y + 0.5, w: knob.w - 1.0, h: knob.h - 1.0 }, size / 2.0 - 0.5, &stroke, 1.0);
     }
 }
@@ -2173,7 +2221,7 @@ fn draw_custom(p: &mut Painter, id: u32, rect: Rect, c: &PaintCtx) {
                     draw_text_edit(p, c.gfx, edit, rect, c.scale, focused && c.caret_on, focused, is_right_aligned(*key), *key == TextKey::ApiKey);
                 }
             } else if let Some(fraction) = c.slider_values.get(&id) {
-                draw_slider(p, rect, *fraction, c.hovered == id, c.dragging == id);
+                draw_slider(p, rect, *fraction, id, c.hovered == id, c.dragging == id);
             }
         }
     }

@@ -23,6 +23,12 @@ impl Color {
         Color { a: (self.a as f64 * factor).round().clamp(0.0, 255.0) as u8, ..self }
     }
 
+    pub fn mix(self, other: Color, amount: f32) -> Color {
+        let p = amount.clamp(0.0, 1.0);
+        let channel = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * p).round() as u8;
+        Self::argb(channel(self.a, other.a), channel(self.r, other.r), channel(self.g, other.g), channel(self.b, other.b))
+    }
+
     pub fn to_hex(self) -> String {
         format!("#{:02X}{:02X}{:02X}{:02X}", self.a, self.r, self.g, self.b)
     }

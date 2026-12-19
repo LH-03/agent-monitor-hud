@@ -265,7 +265,7 @@ fn draw_custom(p: &mut Painter, id: u32, rect: Rect, c: &PickerPaint) {
         ID_VALUE | ID_ALPHA => {
             let key = if id == ID_VALUE { SliderKey::PickerValue } else { SliderKey::PickerAlpha };
             let v = if id == ID_VALUE { c.hsv.value } else { c.hsv.alpha };
-            draw_slider(p, rect, v as f32, c.hovered == id, c.dragging == Some(key));
+            draw_slider(p, rect, v as f32, id, c.hovered == id, c.dragging == Some(key));
         }
         ID_HEX => {
             if let Some(edit) = c.edit {

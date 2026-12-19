@@ -4,6 +4,8 @@
 
 use super::color::Color;
 use super::gfx::Gfx;
+use super::finish::Finish;
+use super::motion::{Channel, Feedback, Motion};
 use super::layout::{El, Fx, IconFit, Kind, Paint, Rect};
 use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -19,6 +21,8 @@ pub struct Painter {
     corners: HashMap<[u32; 5], ID2D1Geometry>,
     round: Option<ID2D1StrokeStyle>,
     pub images: HashMap<String, ID2D1Bitmap>,
+    pub motion: Motion,
+    gradients: HashMap<Vec<(u32, u32)>, ID2D1GradientStopCollection>,
 }
 
 pub struct DrawState<'a> {
@@ -32,6 +36,13 @@ fn rect_f(r: Rect) -> D2D_RECT_F {
     D2D_RECT_F { left: r.x, top: r.y, right: r.x + r.w, bottom: r.y + r.h }
 }
 
+fn overlay(base: &Paint, target: &Paint, amount: f32) -> Option<Paint> {
+    if amount <= 0.0 || target.is_none() { return None; }
+    let Paint::Solid(to) = target else { return Some(target.clone()) };
+    let from = match base { Paint::Solid(c) if c.a > 0 => *c, _ => to.with_alpha(0) };
+    Some(Paint::Solid(from.mix(*to, amount)))
+}
+
 fn key(c: Color) -> u32 {
     ((c.a as u32) << 24) | ((c.r as u32) << 16) | ((c.g as u32) << 8) | c.b as u32
 }
@@ -39,12 +50,13 @@ fn key(c: Color) -> u32 {
 impl Painter {
     pub fn new(target: ID2D1RenderTarget) -> Painter {
         let context = target.cast::<ID2D1DeviceContext>().ok();
-        Painter { target, context, solid: HashMap::new(), shadows: HashMap::new(), corners: HashMap::new(), round: None, images: HashMap::new() }
+        Painter { target, context, solid: HashMap::new(), shadows: HashMap::new(), corners: HashMap::new(), round: None, images: HashMap::new(), motion: Motion::default(), gradients: HashMap::new() }
     }
 
     /// Resources are bound to the render target; drop them when it changes.
     pub fn reset_caches(&mut self) {
         self.solid.clear();
+        self.gradients.clear();
         self.shadows.clear();
         self.corners.clear();
         self.images.clear();
@@ -120,9 +132,17 @@ impl Painter {
     }
 
     pub fn linear(&mut self, stops: &[(f32, Color)], start: (f32, f32), end: (f32, f32)) -> Option<ID2D1Brush> {
-        let gradient: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|(p, c)| D2D1_GRADIENT_STOP { position: *p, color: c.d2d(1.0) }).collect();
+        let signature: Vec<_> = stops.iter().map(|(p, c)| (p.to_bits(), key(*c))).collect();
         unsafe {
-            let collection = self.target.CreateGradientStopCollection(&gradient, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+            let collection = if let Some(cached) = self.gradients.get(&signature) {
+                cached.clone()
+            } else {
+                let gradient: Vec<_> = stops.iter().map(|(p, c)| D2D1_GRADIENT_STOP { position: *p, color: c.d2d(1.0) }).collect();
+                let created = self.target.CreateGradientStopCollection(&gradient, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+                if self.gradients.len() >= 96 { self.gradients.clear(); }
+                self.gradients.insert(signature, created.clone());
+                created
+            };
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                 startPoint: Vector2 { X: start.0, Y: start.1 },
                 endPoint: Vector2 { X: end.0, Y: end.1 },
@@ -198,7 +218,12 @@ impl Painter {
                 }
                 let _ = sink.Close();
                 if closed {
-                    if let Some(brush) = self.paint_brush(area, rect) {
+                    let fill = match area {
+                        Paint::Solid(c) => self.linear(&[(0.0, c.scale_alpha(1.75)), (1.0, c.with_alpha(0))],
+                            (rect.x, rect.y), (rect.x, rect.y + rect.h)),
+                        _ => self.paint_brush(area, rect),
+                    };
+                    if let Some(brush) = fill {
                         self.target.FillGeometry(&geometry, &brush, None);
                     }
                 } else if let Some(brush) = self.paint_brush(stroke, rect) {
@@ -281,28 +306,55 @@ impl Painter {
     }
 
     pub fn draw(&mut self, el: &El, gfx: &Gfx, state: &DrawState) {
+        self.draw_part(el, gfx, state, 1.0, (0.0, 0.0));
+    }
+
+    pub(super) fn draw_part(&mut self, el: &El, gfx: &Gfx, state: &DrawState, alpha: f32, offset: (f32, f32)) {
         if el.collapsed || el.skip {
             return;
         }
         let fx = if el.fx != 0 { (state.fx)(el.fx) } else { None };
         let fx_ref = fx.as_ref();
-        let opacity = el.opacity * fx_ref.map(|f| f.opacity).unwrap_or(1.0)
-            * match &el.hover {
-                Some(h) if state.pressed == el.id && el.id != 0 => h.pressed_opacity,
-                _ => 1.0,
-            };
+        let feedback = if matches!(el.finish, Finish::Row(_)) {
+            // A row remains illuminated when the pointer crosses its action keys.
+            self.motion.feedback(el.id, state.hovered >= el.id && state.hovered - el.id <= 2, false)
+        } else if el.hover.is_some() || matches!(el.finish, Finish::Action { .. } | Finish::Key | Finish::Switch { .. }) {
+            self.motion.feedback(el.id, state.hovered == el.id, state.pressed == el.id)
+        } else { Feedback::default() };
+        let depth = feedback.press.clamp(0.0, 1.0);
+        let opacity = alpha * el.opacity * fx_ref.map(|f| f.opacity).unwrap_or(1.0)
+            * el.hover.as_ref().map_or(1.0, |h| 1.0 - depth * (1.0 - h.pressed_opacity).min(0.12));
         if opacity <= 0.001 {
             return;
         }
-        let rect = el.rect;
+        let bounds = super::finish::visual_bounds(el);
+        let content_surface = matches!(el.finish, Finish::Shell { .. } | Finish::Row(_) | Finish::Gauge { .. });
+        let pulse = fx_ref.map(|f| f.scale).unwrap_or(1.0);
+        // On text surfaces, breathe the material lip without stretching
+        // DirectWrite glyphs or moving any controls outside their hit targets.
+        let rect = if content_surface && (pulse - 1.0).abs() > 0.0001 {
+            let d = (pulse - 1.0).clamp(-0.07, 0.07);
+            bounds.deflate(super::layout::Th::new(-d * 32.0, -d * 15.0, -d * 32.0, -d * 15.0))
+        } else { bounds };
         let mut old_transform = Matrix3x2::default();
-        let scale = fx_ref.map(|f| f.scale).unwrap_or(1.0);
+        let (key_scale, lift) = match el.finish {
+            Finish::Action { .. } => (1.0 + 0.037 * feedback.hover - 0.105 * feedback.press, 0.55 * feedback.hover - 1.1 * feedback.press),
+            Finish::Key => (1.0 - feedback.press * (2.4 / rect.w.max(40.0)), 0.4 * feedback.hover - 0.95 * feedback.press),
+            _ => (1.0, 0.0),
+        };
+        let scale = if content_surface { key_scale } else { pulse * key_scale };
+        let angle = if let Finish::Chevron { key, open } = el.finish {
+            let target = open as u8 as f32;
+            (self.motion.value(Channel::Chevron, key.into(), target) - target) * std::f32::consts::PI
+        } else { 0.0 };
         unsafe {
             self.target.GetTransform(&mut old_transform);
-            if (scale - 1.0).abs() > 0.0005 {
+            if (scale - 1.0).abs() > 0.0005 || angle.abs() > 0.001 || lift.abs() > 0.001 || offset != (0.0, 0.0) {
                 let (cx, cy) = (rect.cx(), rect.cy());
-                let s = Matrix3x2 { M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: cx - cx * scale, M32: cy - cy * scale };
-                self.target.SetTransform(&mul(&s, &old_transform));
+                let (sin, cos) = angle.sin_cos();
+                let (a, b) = (cos * scale, sin * scale);
+                let m = Matrix3x2 { M11: a, M12: b, M21: -b, M22: a, M31: offset.0 + cx - cx*a + cy*b, M32: offset.1 + cy - cy*a - cx*b - lift };
+                self.target.SetTransform(&mul(&m, &old_transform));
             }
         }
         // Glow sits behind the element and is not affected by its own opacity layer.
@@ -319,13 +371,8 @@ impl Painter {
                 Kind::Border { bg: Paint::None, .. } => true,
                 _ => false,
             };
-            self.glow(rect, radius, ellipse, color, blur, glow_opacity * opacity * if see_through { 0.55 } else { 1.0 }, see_through);
-            if see_through {
-                let wash = Paint::Solid(color.with_alpha((glow_opacity * opacity * 0.16 * color.a as f32).clamp(0.0, 255.0) as u8));
-                if let Some(brush) = self.paint_brush(&wash, rect) {
-                    self.fill_round(rect, radius, &brush);
-                }
-            }
+            self.glow(bounds, radius, ellipse, color, blur, glow_opacity * opacity * if see_through { 0.55 } else { 1.0 }, see_through);
+
         }
         let layered = opacity < 0.999;
         if layered {
@@ -344,33 +391,50 @@ impl Painter {
         }
         match &el.kind {
             Kind::Border { bg, stroke, thickness, radius } => {
-                let hovered = el.id != 0 && state.hovered == el.id;
-                let pressed = el.id != 0 && state.pressed == el.id;
-                let (bg, stroke) = match &el.hover {
-                    Some(h) if pressed && !h.pressed_bg.is_none() => (&h.pressed_bg, if h.stroke.is_none() { stroke } else { &h.stroke }),
-                    Some(h) if hovered || pressed => (if h.bg.is_none() { bg } else { &h.bg }, if h.stroke.is_none() { stroke } else { &h.stroke }),
-                    _ => (bg, stroke),
-                };
+                let mut hot_bg = None;
+                let mut hot_stroke = None;
+                if let Some(h) = &el.hover && (feedback.hover > 0.0 || depth > 0.0) {
+                    hot_bg = overlay(bg, &h.bg, feedback.hover);
+                    if let Some(pressed) = overlay(hot_bg.as_ref().unwrap_or(bg), &h.pressed_bg, depth) {
+                        hot_bg = Some(pressed);
+                    }
+                    hot_stroke = overlay(stroke, &h.stroke, feedback.hover);
+                }
+                let bg = hot_bg.as_ref().unwrap_or(bg);
+                let stroke = hot_stroke.as_ref().unwrap_or(stroke);
                 let t = *thickness;
                 let inner_radius = (super::shape::radius(rect, *radius) - t / 2.0).max(0.0);
-                if let Some(brush) = self.paint_brush(bg, rect) {
-                    // Paint beneath the inset stroke too: separate inset fills
-                    // leave a translucent seam along antialiased corners.
-                    self.fill_round(rect, *radius, &brush);
+                if let Finish::Shell { shadow, intensity, .. } = el.finish
+                    && shadow > 0 && intensity > 0 {
+                    self.elevation(rect, *radius, intensity, shadow == 2);
                 }
-                for child in &el.children {
-                    self.draw(child, gfx, state);
+                if let Finish::Switch { on, enabled } = el.finish {
+                    self.switch_face(el, on, enabled, feedback);
+                } else {
+                    if let (Finish::Shell { dark, .. }, Paint::Solid(color)) = (el.finish, bg) {
+                        self.shell_face(rect, *radius, *color, dark);
+                    } else if let Some(brush) = self.paint_brush(bg, rect) {
+                        self.fill_round(rect, *radius, &brush);
+                    }
+                    self.finish_border(el, *radius, feedback);
+                    if let Some((color, _, energy)) = fx_ref.and_then(|f| f.glow) {
+                        self.signal(rect, *radius, color, energy, matches!(el.finish, Finish::Gauge { .. } | Finish::Row(_)));
+                    }
+                    for child in &el.children { self.draw(child, gfx, state); }
                 }
-                if let Some((stops, offset, flow_thickness)) = fx_ref.and_then(|f| f.flow.clone()) {
+                if t > 0.0 && let Some(brush) = self.paint_brush(stroke, rect) {
+                    self.stroke_round(rect.deflate(super::layout::Th::all(t / 2.0)), inner_radius, &brush, t);
+                }
+                if let Some((stops, offset, ft)) = fx_ref.and_then(|f| f.flow.as_ref()) {
                     let x0 = rect.x + rect.w * offset;
-                    if let Some(brush) = self.linear(&stops, (x0, rect.cy()), (x0 + rect.w, rect.cy())) {
-                        let ft = flow_thickness;
-                        self.stroke_round(rect.deflate(super::layout::Th::all(ft / 2.0)), (radius - ft / 2.0).max(0.0), &brush, ft);
+                    if let Some(brush) = self.linear(stops, (x0, rect.y), (x0 + rect.w, rect.y + rect.h.min(52.0))) {
+                        // Concentric strokes put a soft shoulder behind the specular line.
+                        for (width, opacity) in [(ft * 3.6, 0.056), (ft * 2.0, 0.14), (*ft, 1.0)] {
+                            unsafe { brush.SetOpacity(opacity); }
+                            self.stroke_round(rect.deflate(super::layout::Th::all(width * 0.5)), (radius - width * 0.5).max(0.0), &brush, width);
+                        }
                     }
-                } else if t > 0.0
-                    && let Some(brush) = self.paint_brush(stroke, rect) {
-                        self.stroke_round(rect.deflate(super::layout::Th::all(t / 2.0)), inner_radius, &brush, t);
-                    }
+                }
             }
             Kind::Text { color, layout, .. } => {
                 if let (Some((layout, _)), Some(brush)) = (layout, self.paint_brush(color, rect)) {
@@ -390,7 +454,9 @@ impl Painter {
             Kind::Ellipse { fill, stroke, thickness } => {
                 let e = D2D1_ELLIPSE { point: Vector2 { X: rect.cx(), Y: rect.cy() }, radiusX: rect.w / 2.0, radiusY: rect.h / 2.0 };
                 unsafe {
-                    if let Some(brush) = self.paint_brush(fill, rect) {
+                    if let (Finish::Lamp, Paint::Solid(c)) = (el.finish, fill) {
+                        self.lamp(rect, *c);
+                    } else if let Some(brush) = self.paint_brush(fill, rect) {
                         self.target.FillEllipse(&e, &brush);
                     }
                     if *thickness > 0.0
@@ -418,19 +484,32 @@ impl Painter {
                 self.icon(gfx, data, stroke, fill, *thickness, *fit, rect);
             }
             Kind::Custom { custom } => {
-                // Custom hosts (scroll viewers, canvases) clip their content.
+                // Keep overscroll clipped vertically, but allow light to extend
+                // a few DIPs into the shell padding beside the action keys.
+                let list = matches!(el.finish, Finish::ListViewport);
+                let clip = if list { rect.deflate(super::layout::Th::new(-7.0, 0.0, -7.0, 0.0)) } else { rect };
                 unsafe {
-                    self.target.PushAxisAlignedClip(&rect_f(rect), D2D1_ANTIALIAS_MODE_ALIASED);
+                    self.target.PushAxisAlignedClip(&rect_f(clip), D2D1_ANTIALIAS_MODE_ALIASED);
                 }
                 (state.custom)(self, *custom, rect);
                 for child in &el.children {
-                    self.draw(child, gfx, state);
+                    if list && child.width_scope {
+                        for row in &child.children {
+                            if row.rect.y >= clip.y + clip.h { break; }
+                            if row.rect.y + row.rect.h > clip.y { self.draw(row, gfx, state); }
+                        }
+                    } else {
+                        self.draw(child, gfx, state);
+                    }
                 }
                 unsafe {
                     self.target.PopAxisAlignedClip();
                 }
             }
             _ => {
+                if matches!(el.finish, Finish::Navigation(_)) {
+                    self.finish_border(el, 0.0, feedback);
+                }
                 for child in &el.children {
                     self.draw(child, gfx, state);
                 }

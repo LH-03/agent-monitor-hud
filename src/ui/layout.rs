@@ -165,6 +165,8 @@ pub struct El {
     /// Rendered with a lower opacity when the pointer is over it (hover state is
     /// supplied by the window; this marks interactive chrome).
     pub hover: Option<HoverStyle>,
+    /// Decoration and motion applied after arrangement. Never changes hit geometry.
+    pub finish: super::finish::Finish,
     /// A vertical scroll viewport: content is measured unbounded, but the
     /// element asks for no more height than it is offered (WPF ScrollViewer).
     pub scroll_y: bool,
@@ -214,6 +216,7 @@ impl El {
             desired: (0.0, 0.0),
             rect: Rect::default(),
             hover: None,
+            finish: super::finish::Finish::None,
             scroll_y: false,
             joint: false,
             skip: false,
@@ -370,6 +373,11 @@ impl El {
         self.collapsed = c;
         self
     }
+    pub fn finish(mut self, finish: super::finish::Finish) -> Self {
+        self.finish = finish;
+        self
+    }
+
     pub fn hover(mut self, style: HoverStyle) -> El {
         self.hover = Some(style);
         self

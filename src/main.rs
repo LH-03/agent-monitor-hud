@@ -65,8 +65,9 @@ fn speed_check(source: &str, path: &str, as_of: Option<i64>) -> i32 {
     let now=as_of.unwrap_or_else(util::time::now_ms);let path=std::path::Path::new(path);
     let tracker=match source {
         "codex"=> {
-            let model=engine::codex::hydrate(path,now).ok().map(|h|h.model).unwrap_or_default();
-            engine::speed::hydrate_codex(path,&model,now)
+            let session_id = engine::codex::read_identity(path).session_id;
+            let model = engine::codex::hydrate(path, now, &session_id).ok().map(|h| h.model).unwrap_or_default();
+            engine::speed::hydrate_codex(path, &session_id, &model, now)
         },
         "dsh"=> {
             let Some(p)=engine::dsh::read(path) else { return 2 };
@@ -96,7 +97,7 @@ fn dump_file(path: &str) -> i32 {
     let identity = engine::codex::read_identity(path);
     let mut out = std::io::stdout();
     let _ = writeln!(out, "identity found={} session={} client={:?} provider={:?} workspace={:?}", identity.found, identity.session_id, identity.client, identity.provider, identity.workspace);
-    match engine::codex::hydrate(path, now) {
+    match engine::codex::hydrate(path, now, &identity.session_id) {
         Ok(h) => {
             let _ = writeln!(out, "model={:?} workspace={:?} turn_open={} terminal={:?} weekly={:?} five_hour={:?}", h.model, h.workspace, h.turn_open, h.terminal.map(|(s, at)| (s, util::time::local_iso(at))), h.allowance.weekly(), h.allowance.five_hour());
             if let Some(usage) = &h.usage {

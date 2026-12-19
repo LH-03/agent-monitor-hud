@@ -3,6 +3,7 @@
 //! right) with switches, segmented controls and pop-up buttons.
 
 use crate::ui::color::color_or;
+use crate::ui::finish::Finish;
 use crate::ui::gfx::FontKey;
 use crate::ui::hud::UI_FAMILY;
 use crate::ui::layout::{Align, El, HoverStyle, IconFit, Kind, Len, Paint, Th};
@@ -40,6 +41,7 @@ pub fn wrap(t: impl Into<String>, size: f64, color: &str) -> El {
 /// Secondary button: light fill, hairline ring.
 pub fn button(id: u32, content: impl Into<String>) -> El {
     El::border(c("#FFF2F2F5"), c(HAIRLINE), 1.0, 8.0)
+        .finish(Finish::Key)
         .p(Th::new(12.0, 6.0, 12.0, 6.0))
         .id(id)
         .hand()
@@ -49,6 +51,7 @@ pub fn button(id: u32, content: impl Into<String>) -> El {
 
 pub fn danger_button(id: u32, content: impl Into<String>) -> El {
     El::border(c("#FFFFF1F1"), c("#33E5484D"), 1.0, 8.0)
+        .finish(Finish::Key)
         .p(Th::new(12.0, 6.0, 12.0, 6.0))
         .id(id)
         .hand()
@@ -59,6 +62,7 @@ pub fn danger_button(id: u32, content: impl Into<String>) -> El {
 /// The one accent button of a view (e.g. "Apply" in the colour picker).
 pub fn primary_button(id: u32, content: impl Into<String>) -> El {
     El::border(c(BLUE), Paint::None, 1.0, 8.0)
+        .finish(Finish::Key)
         .p(Th::new(14.0, 6.0, 14.0, 6.0))
         .id(id)
         .hand()
@@ -70,6 +74,7 @@ pub fn primary_button(id: u32, content: impl Into<String>) -> El {
 pub fn switch(id: u32, on: bool, enabled: bool) -> El {
     let knob = El::border(c("#FFFFFFFF"), c("#1F000000"), 0.5, 8.0).w(16.0).h(16.0).m(Th::all(2.0)).ha(if on { Align::End } else { Align::Start }).va(Align::Center);
     El::border(c(if on { BLUE } else { "#FFDCDCE1" }), Paint::None, 0.0, 10.0)
+        .finish(Finish::Switch { on, enabled })
         .w(36.0)
         .h(20.0)
         .va(Align::Center)
@@ -82,9 +87,10 @@ pub fn switch(id: u32, on: bool, enabled: bool) -> El {
 
 /// Segmented control: (id, label, selected) per segment.
 pub fn segmented(segments: Vec<(u32, String, bool)>) -> El {
+    let selected_id = segments.iter().find(|s| s.2).map_or(0, |s| s.0);
     let mut row = El::hstack();
     for (id, label, selected) in segments {
-        let mut seg = El::border(c(if selected { CARD_BG } else { "#00FFFFFF" }), c(if selected { "#1A000000" } else { "#00000000" }), if selected { 0.5 } else { 0.0 }, 6.0)
+        let mut seg = El::border(Paint::None, Paint::None, if selected { 0.5 } else { 0.0 }, 6.0)
             .p(Th::new(11.0, 4.0, 11.0, 4.0))
             .id(id)
             .hand()
@@ -94,7 +100,9 @@ pub fn segmented(segments: Vec<(u32, String, bool)>) -> El {
         }
         row.push(seg);
     }
-    El::border(c("#FFEDEDF0"), Paint::None, 0.0, 8.0).p(Th::all(2.0)).va(Align::Center).child(row)
+    El::border(c("#FFE9EAF0"), Paint::None, 0.0, 8.0)
+        .finish(Finish::Segments(selected_id))
+        .p(Th::all(2.0)).va(Align::Center).child(row)
 }
 
 /// Pop-up button. All items are measured (invisible) so the width fits the
@@ -104,8 +112,10 @@ pub fn combo(id: u32, items: &[String], selected: usize, open: bool) -> El {
     for (i, item) in items.iter().enumerate() {
         texts.push(text(item.clone(), 13.0, 400, INK).opacity(if i == selected { 1.0 } else { 0.0 }).va(Align::Center));
     }
-    let chevron = El::icon("M0,0 L3.5,3.5 L7,0", c(MUTED), Paint::None, 1.4, IconFit::Viewbox, 8.0, 4.5).ha(Align::End).va(Align::Center);
+    let chevron = El::icon(if open { "M0,3.5 L3.5,0 L7,3.5" } else { "M0,0 L3.5,3.5 L7,0" }, c(MUTED), Paint::None, 1.4, IconFit::Viewbox, 8.0, 4.5)
+        .finish(Finish::Chevron { key: id, open }).ha(Align::End).va(Align::Center);
     El::border(c(if open { "#FFE8F1FF" } else { "#FFF2F2F5" }), c(if open { "#660A84FF" } else { HAIRLINE }), 1.0, 8.0)
+        .finish(Finish::Key)
         .p(Th::new(10.0, 5.0, 10.0, 5.0))
         .min_w(110.0)
         .va(Align::Center)
@@ -208,7 +218,7 @@ pub fn group(title: Option<String>, rows: Vec<El>, footnote: Option<String>) -> 
 /// Sidebar navigation item with a 14-unit stroke icon.
 pub fn nav_item(id: u32, icon: &str, label: impl Into<String>, selected: bool) -> El {
     let color = if selected { BLUE } else { INK };
-    let mut item = El::border(c(if selected { "#1F0A84FF" } else { "#00FFFFFF" }), Paint::None, 0.0, 8.0)
+    let mut item = El::border(Paint::None, Paint::None, 0.0, 8.0)
         .p(Th::new(10.0, 7.0, 10.0, 7.0))
         .m(Th::new(0.0, 0.0, 0.0, 2.0))
         .id(id)

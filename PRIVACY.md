@@ -8,7 +8,9 @@ Only the bounded metadata needed to show what is running now:
 
 - **Codex** uses the default and optional DeepSeek profile directories. The HUD extracts
   usage counters, quota periods, lifecycle and tool timing, model labels, workspace names,
-  session titles and IDs. The local thread index supplies archive status and parent/child links.
+  session titles and IDs. The HUD opens the local thread index read-only for discovery,
+  archive status and parent/child links. If the log lacks a model name, the HUD can show
+  the model from the index. This fallback never determines cost estimates.
   A file-change notification for `auth.json` invalidates old allowance data. The HUD never
   opens that file.
 - **DeepSeek Harness** (`~/.dsh`): its session projection cache (title, model, token usage,

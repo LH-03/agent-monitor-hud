@@ -2,7 +2,8 @@
 //! Layout styles control the main header; task-list spacing is independent
 //! of content detail and scales with typography across all list styles.
 
-use super::color::color_or;
+use super::color::{Color, color_or};
+use super::finish::Finish;
 use super::gfx::FontKey;
 use super::layout::{Align, El, HoverStyle, IconFit, Kind, Len, Paint, Th};
 use super::style::{self, Role, solid, with_alpha, tint};
@@ -164,9 +165,34 @@ pub fn can_open(t: &TaskView) -> bool {
     t.source == Source::Codex && t.client == "desktop"
 }
 
+fn material(s: &Settings, status: &str, attention: bool) -> Finish {
+    let strength = style::role_opacity(Role::Background, s, status, attention);
+    Finish::Shell {
+        dark: style::dark(s),
+        intensity: (255.0 * strength).round() as u8,
+        shadow: match s.theme.shadow.as_str() { "deep" => 2, "soft" => 1, _ => 0 },
+    }
+}
+
+fn ink(s: &Settings, value: &str, amount: u8) -> Color {
+    color_or(value, "#FF0A84FF").with_alpha(amount)
+        .scale_alpha(style::role_opacity(Role::Decoration, s, "active", false))
+}
+
+fn context_gauge(s: &Settings, task: &TaskView) -> Finish {
+    let Some(snapshot) = task.snapshot.as_ref().filter(|v| v.context_window > 0) else { return Finish::None };
+    let pct = snapshot.context_percent;
+    let level = if s.context_alerts_active() { format::context_alert_level(pct, &s.context_thresholds) } else { 0 };
+    let color = match level { 3 => QUOTA_CRIT, 2 => QUOTA_WARN, _ => &s.accent };
+    Finish::Gauge { fill: ink(s, color, 214), rail: ink(s, &s.muted, 75), value: (pct * 0.01) as f32 }
+}
+
 fn icon_button_scaled(s: &Settings, id: u32, geometry: &str, color: &str, size: f32, margin: Th, tip: String) -> El {
     let k = type_scale(s);
-    El::border(tint(s, color, "#FF8A94A6", 0x08), Paint::None, 0.0, size * 0.28)
+    let dismiss = geometry == DISMISS;
+    let active = if dismiss { "#FFFF605A" } else { color };
+    El::border(tint(s, color, "#FF8A94A6", if dismiss { 26 } else { 35 }), Paint::None, 0.0, size * 0.365)
+        .finish(Finish::Action { tint: ink(s, color, 255), dismiss })
         .w(size)
         .h(size)
         .m(margin)
@@ -175,10 +201,10 @@ fn icon_button_scaled(s: &Settings, id: u32, geometry: &str, color: &str, size: 
         .hand()
         .tip(tip)
         .hover(HoverStyle {
-            bg: tint(s, color, "#FF0A84FF", 0x1C),
+            bg: tint(s, active, "#FF0A84FF", 66),
             stroke: Paint::None,
-            pressed_bg: tint(s, color, "#FF0A84FF", 0x30),
-            pressed_opacity: 0.82,
+            pressed_bg: tint(s, active, "#FF0A84FF", 91),
+            pressed_opacity: 1.0,
         })
         .child(
             El::icon(geometry, solid(color, "#FF0A84FF", Role::Primary, s, "active", false), Paint::None, 1.25 * k, IconFit::Uniform,
@@ -269,7 +295,7 @@ fn density(name: &str) -> Density {
 }
 
 fn metric_text(m: &format::Metric) -> String {
-    if m.key == "model" { m.value.clone() } else { format!("{} {}", m.label, m.value) }
+    format!("{} {}", m.label, m.value)
 }
 
 /// `GetTaskMetricsText`.
@@ -277,23 +303,21 @@ pub fn task_metrics_text(t: &TaskView, c: &Ctx, list: bool) -> String {
     let Some(snapshot) = &t.snapshot else { return c.loc.get("waiting").into() };
     let s = c.s;
     let mut parts = vec![c.loc.get(status_key(t.status)).to_string()];
+    if (list || s.bubble_fields.model) && !snapshot.model.trim().is_empty() {
+        parts.push(snapshot.model.clone());
+    }
+    if s.show_average_tps {
+        parts.push(average_tps_text(t, c));
+    }
     if list {
         let metrics = format::task_list_metrics(snapshot, &s.list_detail, c.loc, &s.number_format);
-        for metric in metrics.primary.iter().filter(|m|m.key!="context") {
-            parts.push(metric_text(metric));
-            if metric.key=="model" && s.show_average_tps { parts.push(average_tps_text(t,c)); }
-        }
-        if snapshot.model.trim().is_empty() && s.show_average_tps { parts.push(average_tps_text(t,c)); }
+        parts.extend(metrics.primary.iter().map(metric_text));
         if !metrics.diagnostics.is_empty() {
             let diagnostics: Vec<String> = metrics.diagnostics.iter().map(metric_text).collect();
             return format!("{}\n{}", parts.join(" · "), diagnostics.join(" · "));
         }
     } else {
         let f = &s.bubble_fields;
-        if f.model && !snapshot.model.trim().is_empty() {
-            parts.push(snapshot.model.clone());
-        }
-        if s.show_average_tps { parts.push(average_tps_text(t,c)); }
         if f.call_total {
             parts.push(format!("{} {}", c.loc.get("callTotal"), format::number(snapshot.call_total, &s.number_format)));
         }
@@ -408,6 +432,7 @@ pub fn build_main(c: &Ctx, m: &MainModel, actions: &mut ActionMap) -> El {
         radius,
     )
     .p(shell_padding)
+    .finish(material(s, status, attention))
     .id(ID_SHELL)
     .fx(fx_key("main.shell"));
     if m.quiet {
@@ -454,7 +479,7 @@ fn content_panel(c: &Ctx, m: &MainModel, status: &str, attention: bool, actions:
     let mut header = El::grid(vec![Len::Auto, Len::Star(1.0), Len::Auto], vec![]);
     let dot_size = s.theme.status_dot_size as f32;
     header.push(
-        El::ellipse(solid(&s.status_color(status), "#FF8E8E93", Role::Status, s, status, attention), dot_size)
+        El::ellipse(solid(&s.status_color(status), "#FF8E8E93", Role::Status, s, status, attention), dot_size).finish(Finish::Lamp)
             .m(Th::new(0.0, 0.0, d.header_gap * type_scale(s) + SPREAD_GAP * 0.4 * m.spread.0, 0.0))
             .va(Align::Center)
             .collapsed(!s.show_status_dot)
@@ -468,7 +493,8 @@ fn content_panel(c: &Ctx, m: &MainModel, status: &str, attention: bool, actions:
         let k = type_scale(s);
         header.push(
             // The disclosure and row actions share one control size and radius.
-            El::border(tint(s, &s.accent, "#FF0A84FF", 0x08), Paint::None, 0.0, d.action_size * k * 0.28)
+            El::border(tint(s, &s.accent, "#FF0A84FF", 42), Paint::None, 0.0, d.action_size * k * 0.50)
+                .finish(Finish::Action { tint: ink(s, &s.accent, 255), dismiss: false })
                 .p(scale_th(Th::new(d.toggle_padding, 0.0, d.toggle_padding, 0.0), k))
                 .m(Th::new(d.header_gap * k + SPREAD_GAP * 0.4 * m.spread.0, 0.0, 0.0, 0.0))
                 .min_w((d.action_size * k).round())
@@ -479,10 +505,10 @@ fn content_panel(c: &Ctx, m: &MainModel, status: &str, attention: bool, actions:
                 .hand()
                 .tip(c.sloc.get("activeTasks"))
                 .hover(HoverStyle {
-                    bg: tint(s, &s.accent, "#FF0A84FF", 0x1C),
+                    bg: tint(s, &s.accent, "#FF0A84FF", 73),
                     stroke: Paint::None,
-                    pressed_bg: tint(s, &s.accent, "#FF0A84FF", 0x30),
-                    pressed_opacity: 0.84,
+                    pressed_bg: tint(s, &s.accent, "#FF0A84FF", 98),
+                    pressed_opacity: 1.0,
                 })
                 .child({
                     let blue = solid(&s.accent, "#FF0A84FF", Role::Primary, s, status, attention);
@@ -495,6 +521,7 @@ fn content_panel(c: &Ctx, m: &MainModel, status: &str, attention: bool, actions:
                         9.0 * k,
                         5.6 * k,
                     )
+                    .finish(Finish::Chevron { key: ID_TOGGLE, open: list_expanded })
                     .va(Align::Center);
                     let mut content = El::hstack().ha(Align::Center).va(Align::Center);
                     if !list_expanded {
@@ -511,7 +538,7 @@ fn content_panel(c: &Ctx, m: &MainModel, status: &str, attention: bool, actions:
         let rows = task_list(c, tasks, m.detached, m.spread.1, actions);
         // The list takes the width its rows need (no fixed minimum), so a
         // short list leaves no band of empty space.
-        panel.push(El::new(Kind::Custom { custom: SCROLL_LIST }).m(Th::new(0.0, (d.section_gap * type_scale(s)).round(), 0.0, 0.0)).min_w(360.0).max_h(420.0).child(rows));
+        panel.push(El::new(Kind::Custom { custom: SCROLL_LIST }).finish(Finish::ListViewport).m(Th::new(0.0, (d.section_gap * type_scale(s)).round(), 0.0, 0.0)).min_w(360.0).max_h(420.0).child(rows));
     }
     panel
 }
@@ -780,6 +807,7 @@ fn quota_items(c: &Ctx, d: &crate::model::Snapshot, account: &crate::engine::Acc
             item.kind = Kind::Border { bg: tint(s, &s.foreground, "#FF111827", 0x0D), stroke: Paint::None, thickness: 0.0, radius: 12.0 * k };
             item.padding = scale_th(density(&s.list_density).metric_padding, k);
             item.min_h = 0.0;
+            item.finish = Finish::Badge(ink(s, &s.foreground, 214));
         }
         items.push(item.va(Align::Center).tip(tip.join(" · ")).child(content));
     }
@@ -1009,7 +1037,7 @@ pub(super) fn task_row(c: &Ctx, t: &TaskView, index: u32, detached: bool, row_ga
         vec![Len::Auto, Len::Auto, Len::Auto, Len::Auto, Len::Star(1.0), Len::Auto, Len::Auto],
         if detailed || s.list_style == "cards" { vec![Len::Auto, Len::Auto] } else { vec![] },
     );
-    let dot = El::ellipse(solid(&s.status_color(status), "#FF8E8E93", Role::Status, s, status, attention), (7.0 * k).round())
+    let dot = El::ellipse(solid(&s.status_color(status), "#FF8E8E93", Role::Status, s, status, attention), (7.0 * k).round()).finish(Finish::Lamp)
         .m(scale_th(d.dot_margin, k))
         .va(Align::Center)
         .fx(fx_key(&format!("row.dot:{}", t.key)))
@@ -1021,6 +1049,7 @@ pub(super) fn task_row(c: &Ctx, t: &TaskView, index: u32, detached: bool, row_ga
         (d.badge_radius * k).round(),
     )
     .p(scale_th(d.source_padding, k))
+    .finish(Finish::Badge(ink(s, &s.foreground, 220)))
     .m(scale_th(d.source_margin, k))
     .va(Align::Center)
     .tip(source_label(t, c.loc))
@@ -1074,6 +1103,7 @@ pub(super) fn task_row(c: &Ctx, t: &TaskView, index: u32, detached: bool, row_ga
         0.0,
         (d.badge_radius * k).round(),
     )
+    .finish(context_gauge(s, t))
     .p(scale_th(d.context_padding, k))
     .m(scale_th(d.context_margin, k))
     .shared_width(3)
@@ -1147,6 +1177,7 @@ pub(super) fn task_row(c: &Ctx, t: &TaskView, index: u32, detached: bool, row_ga
     };
     El::border(Paint::None, Paint::None, 0.0, d.card_radius.max(9.0))
         .m(Th::new(0.0, row_gap, 0.0, row_gap))
+        .finish(Finish::Row(ink(s, &s.accent, 255)))
         .id(id(ROW_SURFACE))
         .fx(fx_key(&format!("row.surface:{}", t.key)))
         .tip(if s.open_task_on_double_click && can_open(t) { c.sloc.get("openTaskTooltip") } else { "" })
@@ -1172,7 +1203,7 @@ fn quiet_task_light(c: &Ctx, t: &TaskView) -> El {
     let mark = if c.s.idle_layout != "overall" && c.s.idle_task_style == "bar" {
         El::border(color, Paint::None, 0.0, 1.5).w(12.0).h(3.0)
     } else {
-        El::ellipse(color, 5.0)
+        El::ellipse(color, 5.0).finish(Finish::Lamp)
     };
     El::hstack().va(Align::Center)
         .child(mark.va(Align::Center).m(Th::new(0.0, 0.0, 5.0, 0.0)))
@@ -1182,7 +1213,7 @@ fn quiet_task_light(c: &Ctx, t: &TaskView) -> El {
 
 fn quiet_panel(c: &Ctx, m: &MainModel) -> El {
     if c.s.idle_layout == "overall" {
-        return El::ellipse(solid(&c.s.status_color(m.overall), "#FF8E8E93", Role::Status, c.s, m.overall, false), 6.0)
+        return El::ellipse(solid(&c.s.status_color(m.overall), "#FF8E8E93", Role::Status, c.s, m.overall, false), 6.0).finish(Finish::Lamp)
             .ha(Align::Center).va(Align::Center).fx(fx_key("main.dot"));
     }
     let vertical = c.s.idle_layout == "vertical";
@@ -1210,7 +1241,7 @@ pub fn build_bubble(c: &Ctx, t: &TaskView, collapsed: bool, manual: Option<(f32,
     let attention = t.attention_until > c.now;
     let notice = t.notice.is_some();
     let family = s.theme.font_family.as_str();
-    let dot = El::ellipse(solid(&s.status_color(status), "#FF8E8E93", Role::Status, s, status, attention), s.theme.status_dot_size as f32)
+    let dot = El::ellipse(solid(&s.status_color(status), "#FF8E8E93", Role::Status, s, status, attention), s.theme.status_dot_size as f32).finish(Finish::Lamp)
         .m(if collapsed { Th::ZERO } else { scale_th(d.dot_margin, k) })
         .va(Align::Center)
         .fx(fx_key(&format!("bubble.dot:{}", t.key)))
@@ -1221,6 +1252,7 @@ pub fn build_bubble(c: &Ctx, t: &TaskView, collapsed: bool, manual: Option<(f32,
             .child(
                 El::border(source_badge_background(t, s, 20), Paint::None, 0.0, d.badge_radius * k)
                     .p(scale_th(d.source_padding, k))
+                    .finish(Finish::Badge(ink(s, &s.foreground, 220)))
                     .m(scale_th(d.source_margin, k))
                     .va(Align::Center)
                     .tip(source_label(t, c.loc))
@@ -1249,6 +1281,7 @@ pub fn build_bubble(c: &Ctx, t: &TaskView, collapsed: bool, manual: Option<(f32,
                     0.0,
                     d.badge_radius * k,
                 )
+                .finish(context_gauge(s, t))
                 .p(scale_th(d.context_padding, k))
                 .m(scale_th(d.context_margin, k))
                 .min_h((22.0 * k).round())
@@ -1283,6 +1316,7 @@ pub fn build_bubble(c: &Ctx, t: &TaskView, collapsed: bool, manual: Option<(f32,
         if collapsed { 10.0 } else { s.corner_radius as f32 },
     )
     .p(if collapsed { Th::new(10.0, 6.0, 10.0, 6.0) } else { scale_th(d.bubble_padding, k) })
+    .finish(material(s, status, attention))
     .id(ID_BUBBLE_SHELL)
     .tip(if s.open_task_on_double_click && can_open(t) { c.sloc.get("openTaskTooltip") } else { "" })
     .fx(fx_key(&format!("bubble.shell:{}", t.key)))
@@ -1356,6 +1390,7 @@ pub fn build_notice(c: &Ctx, t: &TaskView) -> Option<El> {
                 .h(24.0)
                 .m(Th::new(8.0, 0.0, 0.0, 0.0))
                 .va(Align::Center)
+                .finish(Finish::Action { tint: ink(s, &s.foreground, 255), dismiss: true })
                 .id(ID_NOTICE_CLOSE)
                 .hand()
                 .tip(c.sloc.get("agentNotificationDismiss"))
@@ -1383,6 +1418,7 @@ pub fn build_notice(c: &Ctx, t: &TaskView) -> Option<El> {
     .p(Th::new(12.0, 10.0, 12.0, 11.0))
     .min_w(300.0)
     .max_w(440.0)
+    .finish(material(s, "active", true))
     .id(ID_NOTICE_CARD)
     .fx(fx_key("notice.card"))
     .child(El::vstack().child(header).child(message));
@@ -1422,6 +1458,42 @@ mod quota_tests {
         assert!(check(&doc,&task,true).contains("TPS 7.5"));
         task.snapshot.as_mut().unwrap().average_tps=None;
         assert!(check(&doc,&task,true).contains("TPS --"));
+    }
+
+    #[test]
+    fn tps_stays_before_cache_with_or_without_model_in_every_list_detail() {
+        let catalog = Catalog::load(std::path::Path::new("nonexistent-preview-locales"));
+        let mut task = crate::ui::preview::synthetic(1, 1000);
+        task.status = "active";
+        task.snapshot.as_mut().unwrap().average_tps = Some(34.2);
+        for detail in ["compact", "balanced", "detailed"] {
+            for show in [true, false] {
+                let mut doc = crate::config::defaults();
+                doc["multiTask"]["listDetail"] = serde_json::json!(detail);
+                doc["multiTask"]["showAverageTps"] = serde_json::json!(show);
+                let settings = Settings::from(&doc);
+                for loc in [&catalog.zh, &catalog.en] {
+                    let ctx = Ctx { s: &settings, loc, sloc: loc, zh: &catalog.zh, en: &catalog.en, now: 1000, image_available: false };
+                    for model in ["gpt-6.3-astra", "", "   "] {
+                        task.snapshot.as_mut().unwrap().model = model.into();
+                        let text = task_metrics_text(&task, &ctx, true);
+                        let row: Vec<_> = text.lines().next().unwrap().split(" · ").collect();
+                        let mut i = 1;
+                        if !model.trim().is_empty() {
+                            assert_eq!(row[i], model);
+                            i += 1;
+                        }
+                        if show {
+                            assert_eq!(row[i], "TPS 34.2");
+                            i += 1;
+                        }
+                        assert!(row[i].starts_with(loc.get("cacheHitRate")), "{text}");
+                        assert_eq!(text.matches("TPS").count(), usize::from(show));
+                        assert_eq!(text.lines().count(), 1 + usize::from(detail == "detailed"));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

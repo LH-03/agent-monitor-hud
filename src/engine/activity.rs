@@ -1,5 +1,5 @@
-//! Codex `state_5.sqlite` liveness hints (thread id, rollout path, updated
-//! time only) through the Windows system SQLite (`winsqlite3.dll`), opened
+//! Codex `state_5.sqlite` thread index and optional model hints
+//! through the Windows system SQLite (`winsqlite3.dll`), opened
 //! read-only. Any failure degrades to file-based discovery.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -176,19 +176,24 @@ impl Row<'_> {
     }
 }
 
-pub(super) fn recent_user_sessions(database: &Path, cutoff_ms: i64, limit: usize) -> Vec<(Activity, bool)> {
+pub(super) fn recent_user_sessions(database: &Path, cutoff_ms: i64, limit: usize) -> Vec<(Activity, bool, String)> {
     let Some(db) = Database::open(database) else { return Vec::new() };
     // Include recently archived IDs even when Codex has moved the rollout
     // out of sessions. They can still have a visible row in the running HUD.
-    let sql = format!(
-        "SELECT id, rollout_path, updated_at_ms, archived FROM threads WHERE thread_source IN ('user', 'agent_created_thread')
-         AND updated_at_ms >= {cutoff_ms} ORDER BY updated_at_ms DESC LIMIT {}",
-        limit.clamp(1, 256)
-    );
-    db.query(&sql, |row| {
-        let entry = Activity { session_id: row.text(0), rollout_path: row.text(1), updated_ms: row.int(2) };
-        (entry, row.int(3) != 0)
-    }).unwrap_or_default()
+    // Keep discovery working on older indexes without the model column.
+    let query = |column: &str| {
+        let sql = format!(
+            "SELECT id, rollout_path, updated_at_ms, archived, {column} FROM threads
+             WHERE thread_source IN ('user', 'agent_created_thread')
+             AND updated_at_ms >= {cutoff_ms} ORDER BY updated_at_ms DESC LIMIT {}",
+            limit.clamp(1, 256)
+        );
+        db.query(&sql, |row| {
+            let entry = Activity { session_id: row.text(0), rollout_path: row.text(1), updated_ms: row.int(2) };
+            (entry, row.int(3) != 0, row.text(4))
+        })
+    };
+    query("model").or_else(|| query("NULL")).unwrap_or_default()
 }
 
 /// Walk from recent workers towards their user-owned thread. An open edge

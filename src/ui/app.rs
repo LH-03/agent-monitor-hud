@@ -117,6 +117,7 @@ pub struct App {
     update_signature: String,
     hovered: (Option<HWND>, u32),
     pressed: (Option<HWND>, u32),
+    pressed_task: Option<String>,
     drag: Option<Drag>,
     paused: bool,
     hidden: bool,
@@ -132,6 +133,8 @@ pub struct App {
     pub settings_window: Option<super::settings::SettingsWindow>,
     taskbar_created: u32,
     animating: bool,
+    last_animation_frame: f64,
+    system_motion: bool,
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -202,6 +205,7 @@ pub fn run(args: &[String]) -> i32 {
         update_signature: String::new(),
         hovered: (None, 0),
         pressed: (None, 0),
+        pressed_task: None,
         drag: None,
         paused: false,
         hidden: false,
@@ -214,6 +218,8 @@ pub fn run(args: &[String]) -> i32 {
         settings_window: None,
         taskbar_created,
         animating: false,
+        last_animation_frame: 0.0,
+        system_motion: super::motion::system_enabled(),
     };
     let main_hwnd = app.main.hwnd;
     APP.with(|a| *a.borrow_mut() = Some(app));
@@ -478,6 +484,8 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                self.system_motion = super::motion::system_enabled();
+                if !self.system_motion { self.anims.clear(); }
                 self.render();
                 None
             }
@@ -532,6 +540,11 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_CAPTURECHANGED => {
+                if self.pressed.0 == Some(hwnd) && lp.0 != hwnd.0 as isize {
+                    self.pressed = (None, 0);
+                    self.pressed_task = None;
+                    self.rerender_window(hwnd);
+                }
                 if self.drag.as_ref().is_some_and(|d| d.window == hwnd) && lp.0 != hwnd.0 as isize {
                     self.finish_drag(hwnd);
                 }
@@ -575,6 +588,10 @@ impl App {
 
     pub fn locale(&self) -> Arc<crate::locale::Locale> {
         self.catalog.get(&self.settings.language)
+    }
+
+    pub(super) fn transitions_enabled(&self) -> bool {
+        self.system_motion && self.settings.animate_updates
     }
 
     fn list_visible(&self) -> bool {
@@ -636,13 +653,14 @@ impl App {
         self.main_actions = actions;
         let max_w = ((monitor.bounds.right - monitor.bounds.left) as f32 / dpi + inset * 2.0).max(480.0);
         self.load_image_resource();
-        self.main.set_root_quiet(&self.gfx, root, (max_w, f32::INFINITY), self.quiet, self.settings.animate_updates);
+        self.main.set_root_quiet(&self.gfx, root, (max_w, f32::INFINITY), self.quiet, self.transitions_enabled());
         self.apply_list_scroll();
         self.position_main();
         self.main.alpha = if self.settings.transparency_mode == "uniform" { (self.settings.opacity * 255.0).round().clamp(0.0, 255.0) as u8 } else { 255 };
         self.main.set_topmost(self.settings.always_on_top);
         self.main.set_ex_style_flag(WS_EX_TRANSPARENT, self.settings.mouse_passthrough);
         self.paint(self.main.hwnd);
+        self.ensure_anim_timer();
     }
 
     fn load_image_resource(&mut self) {
@@ -733,7 +751,8 @@ impl App {
         let pressed = if self.pressed.0 == Some(hwnd) { self.pressed.1 } else { 0 };
         let now = time::now_ms() as f64;
         let anims = &self.anims;
-        let fx = move |key: u64| anims.get(&key).map(|a| a.fx(now));
+        let enabled = self.system_motion;
+        let fx = move |key: u64| anims.get(&key).filter(|_| enabled).map(|a| a.fx(now));
         let custom = |_: &mut super::paint::Painter, _: u32, _: Rect| {};
         let state = DrawState { hovered, pressed, fx: &fx, custom: &custom };
         let gfx = &self.gfx;
@@ -749,6 +768,7 @@ impl App {
 
     fn rerender_window(&mut self, hwnd: HWND) {
         self.paint(hwnd);
+        self.ensure_anim_timer();
     }
 
     // ---------------------------------------------------------------- bubbles
@@ -796,12 +816,15 @@ impl App {
             let bubble = self.bubbles.get_mut(key).unwrap();
             let root = hud::build_bubble(&ctx, &task, bubble.collapsed, bubble.manual_size);
             bubble.surface.refresh_dpi();
-            bubble.surface.set_root_quiet(&self.gfx, root, (960.0, 360.0), bubble.collapsed, self.settings.animate_updates);
+            bubble.surface.set_root_quiet(&self.gfx, root, (960.0, 360.0), bubble.collapsed, self.system_motion && self.settings.animate_updates);
             bubble.surface.alpha = if self.settings.transparency_mode == "uniform" { (self.settings.opacity * 255.0).round() as u8 } else { 255 };
         }
         self.position_bubbles();
         for key in &keys {
-            let Some(bubble) = self.bubbles.get(key) else { continue };
+            let Some(bubble) = self.bubbles.get_mut(key) else { continue };
+            if !bubble.surface.visible {
+                bubble.surface.arrive(if bubble.surface.pos.1 > self.main.pos.1 { -6.0 } else { 6.0 });
+            }
             let hwnd = bubble.surface.hwnd;
             bubble.surface.set_topmost(self.settings.always_on_top);
             bubble.surface.set_ex_style_flag(WS_EX_TRANSPARENT, self.settings.mouse_passthrough);
@@ -944,7 +967,9 @@ impl App {
         }
         // Anchor: the task's own bubble when detached, otherwise the main HUD.
         let anchor = self.bubbles.get(&task.key).map(|b| (b.surface.pos, b.surface.px_size(), hud::BUBBLE_INSET)).unwrap_or((self.main.pos, self.main.px_size(), hud::MAIN_INSET));
+        let animate = self.transitions_enabled();
         let (notice_key, notice_rev, surface) = self.notice.as_mut().unwrap();
+        surface.animate = animate;
         *notice_key = task.key.clone();
         *notice_rev = revision;
         surface.refresh_dpi();
@@ -962,6 +987,7 @@ impl App {
         let x = if right { ax + aw - anchor_inset - (w - own_inset) } else { ax + anchor_inset - own_inset };
         let y = if below { ay + ah - anchor_inset + gap - own_inset } else { ay + anchor_inset - gap - (h - own_inset) };
         surface.pos = clamp_custom(x, y, work, w, h, own_inset);
+        if fresh { surface.arrive(if below { -8.0 } else { 8.0 }); }
         surface.alpha = 255;
         let hwnd = surface.hwnd;
         self.paint(hwnd);
@@ -1060,7 +1086,7 @@ impl App {
                 }
             }
         }
-        // Subtle fade when tasks, mode or status phase really change.
+        // A short edge response only on real state changes, never per token.
         let signature = format!(
             "{}|{}|{}|{}",
             s.display_mode,
@@ -1070,7 +1096,7 @@ impl App {
         );
         let attention_active = tasks.iter().any(|t| t.attention_until > now);
         if s.animate_updates && !self.update_signature.is_empty() && self.update_signature != signature && !attention_active {
-            self.anims.insert(hud::fx_key("main.shell"), anim::update_fade(nowf));
+            self.anims.insert(hud::fx_key("main.shell"), anim::update_light(&s, nowf));
         }
         self.update_signature = signature;
     }
@@ -1104,12 +1130,16 @@ impl App {
     fn ensure_anim_timer(&mut self) {
         let now = time::now_ms() as f64;
         self.anims.retain(|_, a| !a.finished(now));
-        let moving = self.anims.values().any(|a| a.moving(now)) || self.main.transitioning() || self.bubbles.values().any(|b| b.surface.transitioning());
+        let moving = !self.hidden && (self.anims.values().any(|a| self.system_motion && a.moving(now))
+            || self.main.transitioning() || self.tooltip.surface.arriving()
+            || self.bubbles.values().any(|b| b.surface.transitioning() || b.surface.arriving())
+            || self.notice.as_ref().is_some_and(|n| n.2.transitioning() || n.2.arriving()));
         if moving && !self.animating {
             unsafe {
-                SetTimer(Some(self.main.hwnd), TIMER_ANIM, 16, None);
+                SetTimer(Some(self.main.hwnd), TIMER_ANIM, super::motion::FRAME_MS, None);
             }
             self.animating = true;
+            self.last_animation_frame = now;
         } else if !moving && self.animating {
             unsafe {
                 let _ = KillTimer(Some(self.main.hwnd), TIMER_ANIM);
@@ -1120,13 +1150,15 @@ impl App {
 
     fn on_anim_tick(&mut self) {
         let now = time::now_ms() as f64;
-        let keys: Vec<u64> = self.anims.iter().filter(|(_, a)| a.moving(now) || a.moving(now - 40.0)).map(|(k, _)| *k).collect();
+        // Always paint the settling frame, even if a busy UI thread missed
+        // several ticks. Do not leave the last glow or pressed state on screen.
+        let previous = std::mem::replace(&mut self.last_animation_frame, now);
+        let keys: Vec<u64> = self.anims.iter()
+            .filter(|(_, a)| a.moving(now) || a.moving(previous) || a.finished(now))
+            .map(|(k, _)| *k).collect();
         let mut windows: Vec<HWND> = self.bubbles.values().filter(|b| b.surface.transitioning()).map(|b| b.surface.hwnd).collect();
         if self.main.transitioning() { windows.push(self.main.hwnd); }
-        if keys.is_empty() && windows.is_empty() {
-            self.ensure_anim_timer();
-            return;
-        }
+        if let Some((_, _, s)) = &self.notice && s.transitioning() { windows.push(s.hwnd); }
         // Repaint only the windows that host a moving element.
         for key in keys {
             if self.main.root.as_ref().is_some_and(|r| layout::find_fx(r, key).is_some()) {
@@ -1145,6 +1177,13 @@ impl App {
         }
         windows.sort_by_key(|h| h.0 as isize);
         windows.dedup();
+        self.tooltip.surface.advance_arrival();
+        for bubble in self.bubbles.values_mut() {
+            if !windows.contains(&bubble.surface.hwnd) { bubble.surface.advance_arrival(); }
+        }
+        if let Some((_, _, notice)) = self.notice.as_mut() && !windows.contains(&notice.hwnd) {
+            notice.advance_arrival();
+        }
         for hwnd in windows {
             self.paint(hwnd);
         }
@@ -1250,7 +1289,7 @@ impl App {
             return None;
         };
         let (x, y) = surface.to_dip(pt.0, pt.1);
-        surface.root.as_ref().and_then(|r| layout::hit(r, x, y))
+        surface.hit(x, y)
     }
 
     fn hovered_hand(&self, hwnd: HWND) -> bool {
@@ -1332,6 +1371,7 @@ impl App {
             } else if entering && self.bubbles.values().any(|b| b.surface.hwnd == hwnd && b.collapsed) {
                 self.update_quiet();
                 self.render_bubbles();
+                self.ensure_anim_timer();
             } else {
                 self.rerender_window(hwnd);
             }
@@ -1356,6 +1396,7 @@ impl App {
         let clickable = self.is_button(hwnd, id);
         if clickable {
             self.pressed = (Some(hwnd), id);
+            self.pressed_task = self.main_actions.get(&id).map(|a| a.0.clone());
             unsafe {
                 SetCapture(hwnd);
             }
@@ -1413,6 +1454,7 @@ impl App {
             return;
         }
         let pressed = self.pressed;
+        let pressed_task = self.pressed_task.take();
         self.pressed = (None, 0);
         unsafe {
             let _ = ReleaseCapture();
@@ -1422,7 +1464,9 @@ impl App {
         }
         let id = self.hit(hwnd, pt).map(|h| h.0).unwrap_or(0);
         self.rerender_window(hwnd);
-        if id != pressed.1 {
+        // A task may disappear while a key is held. Never apply the click
+        // to the next task that inherited its visual row.
+        if id != pressed.1 || pressed_task.as_ref() != self.main_actions.get(&id).map(|a| &a.0) {
             return;
         }
         self.click(hwnd, id);
@@ -1511,6 +1555,12 @@ impl App {
 
     fn on_double_click(&mut self, hwnd: HWND, pt: (i32, i32)) {
         let id = self.hit(hwnd, pt).map(|h| h.0).unwrap_or(0);
+        // With CS_DBLCLKS the second tap arrives as a double-click instead
+        // of a button-down. The disclosure still needs a release to reverse.
+        if hwnd == self.main.hwnd && id == hud::ID_TOGGLE {
+            self.on_left_down(hwnd, pt);
+            return;
+        }
         if hwnd == self.main.hwnd && id == hud::ID_MAIN_RESIZE {
             // Back to the tight bubble.
             json::set(&mut self.document, &["mainBubble", "spreadX"], json::number(0.0));
@@ -1562,9 +1612,12 @@ impl App {
                 return;
             }
         }
-        let root = super::tooltip::default_tip(&text);
+        let root = super::tooltip::default_tip(&text, &self.settings);
         let monitor = monitor_for_point(current);
+        let enabled = self.transitions_enabled();
         let surface = &mut self.tooltip.surface;
+        surface.animate = enabled;
+        surface.arrive(0.0);
         unsafe {
             let _ = SetWindowPos(surface.hwnd, Some(HWND_TOPMOST), current.x, current.y, 1, 1, SWP_NOACTIVATE | SWP_NOSIZE);
         }
@@ -1585,6 +1638,7 @@ impl App {
         surface.show(false);
         surface.set_topmost(true);
         self.tooltip.text = text;
+        self.ensure_anim_timer();
     }
 
     fn hide_tooltip(&mut self) {
@@ -1683,6 +1737,7 @@ impl App {
                 if let Some((_, _, s)) = self.notice.as_mut() {
                     s.hide();
                 }
+                self.ensure_anim_timer();
             }
             "pause" => {
                 self.paused = !self.paused;

@@ -211,11 +211,8 @@ pub struct TaskListMetrics {
 
 pub fn task_list_metrics(s: &Snapshot, detail: &str, locale: &Locale, mode: &str) -> TaskListMetrics {
     let m = |key: &'static str, value: String| Metric { key, label: label(locale, key), value };
-    let mut primary = vec![m("context", context_value(s))];
-    if !s.model.trim().is_empty() {
-        primary.push(m("model", s.model.clone()));
-    }
-    primary.push(m("cacheHitRate", cache_hit_rate(s.input, s.cached)));
+    // The context badge and the shared status/model/TPS prefix are rendered separately.
+    let mut primary = vec![m("cacheHitRate", cache_hit_rate(s.input, s.cached))];
     if detail == "balanced" || detail == "detailed" {
         primary.push(m("callTotal", number(s.call_total, mode)));
     }

@@ -35,6 +35,8 @@ Ellipse / Icon / Bar / Sparkline) reproduces the XAML measure/arrange rules, so 
 match the 3.x windows. The settings window and color picker are drawn by the same engine. No GPU
 device is created.
 
+`ui/finish.rs` applies surface lighting after layout. `ui/motion.rs` samples controls by window and control ID using monotonic time. `ui/disclosure.rs` uses the same presented geometry to paint the list and test pointer hits. During transitions the backing bitmap accommodates both endpoints and shrinks at rest. Window arrivals reuse the rendered pixels. Animation timers stop when no active track remains.
+
 The main bubble's corner drag only loosens spacing (gaps, padding, list row spacing) between a
 tight and a fully spread layout; type never scales and the bubble never reflows into a box.
 
@@ -56,6 +58,10 @@ tight and a fully spread layout; type never scales and the bubble never reflows 
   activity index is queried every 2 seconds during activity and every 5 seconds idle, without relying
   on database/WAL file timestamps. The forward reader resumes at the last complete newline.
   User-visible threads created by another task participate in normal discovery.
+  A response's `token_usage_record` can restore the current model even when the turn began
+  outside the log tail. Records attributed to another thread are ignored. Only `token_count`
+  updates usage totals. When the model changes, the last settled usage keeps its original
+  model for pricing. The read-only thread index supplies a display fallback only.
   File and index changes trigger discovery. Task activity comes from turn events, progress
   and usage records, so a settings write cannot revive an old conversation.
 - The spawn index links recent child threads to their top-level tasks. The HUD checks each child's

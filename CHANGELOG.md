@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.7.0 - HUD motion and Codex model tracking
+
+- Expand or collapse the task list from its current position, even when you click again mid-transition. Keep task actions aligned with the rows on screen.
+- Add subtle edge lighting, hover and press feedback, and a usage line inside the context badge. Keep the existing layout, text sizes and button targets.
+- Animate switches, selectors, menus and quiet mode. The HUD respects the Windows animation preference and the **Interface transitions** setting.
+- Recover missing model names in long Codex conversations. Show the latest model after a switch while keeping earlier usage priced at the model that produced it.
+- Keep model, TPS and cache hit rate in a consistent order. Exclude responses from other threads when reading a forked conversation.
+
 ## 4.6.0 - Quota periods, task discovery and usage tracking
 
 - Show Codex quota periods as reported by the account, including single and nonstandard windows. Display credits, personal spending limits and reset credits separately when available. Clear expired readings and previous account data.

@@ -100,6 +100,8 @@ pub struct Task {
     pub title: String,
     pub workspace: String,
     pub model: String,
+    // Display fallback only. An index setting must never price a response.
+    indexed_model: String,
     pub client: &'static str,
     pub provider: String,
     pub snapshot: Option<Snapshot>,
@@ -155,6 +157,7 @@ impl Task {
             title: String::new(),
             workspace: String::new(),
             model: String::new(),
+            indexed_model: String::new(),
             client: "unknown",
             provider: String::new(),
             snapshot: None,
@@ -580,7 +583,7 @@ impl Engine {
             // Open writers can leave the database/WAL timestamp unchanged,
             // and a WAL reuses its allocation. Query the small indexed table
             // at the discovery cadence instead of caching those file stamps.
-            for (activity, archived) in activity::recent_user_sessions(&profile.database_path, cutoff, MAX_TASKS * 2) {
+            for (activity, archived, model) in activity::recent_user_sessions(&profile.database_path, cutoff, MAX_TASKS * 2) {
                 if activity.session_id.is_empty() { continue; }
                 if archived {
                     for task in self.tasks.values_mut().filter(|t| t.profile == profile.id && t.session_id == activity.session_id) {
@@ -595,6 +598,12 @@ impl Engine {
                 if let Some(task) = self.tasks.get_mut(&path_key(&path)) {
                     if task.internal && task.session_id == activity.session_id {
                         task.internal = false;
+                        changed = true;
+                    }
+                    if task.profile == profile.id && task.session_id == activity.session_id
+                        && task.model.is_empty() && task.indexed_model != model.trim()
+                    {
+                        task.indexed_model = model.trim().to_owned();
                         changed = true;
                     }
                     if activity.updated_ms > task.runtime_activity_at {
@@ -853,7 +862,7 @@ impl Engine {
         } else { identity.provider.clone() };
         task.title = self.titles.get(task.profile).map(|t| t.title(&task.session_id)).unwrap_or_default();
         if task.internal || !task.enabled(&self.settings.sources) { return; }
-        match codex::hydrate(&task.path, now) {
+        match codex::hydrate(&task.path, now, &task.session_id) {
             Ok(h) => {
                 task.reader = jsonl::IncrementalReader::at(h.length);
                 if !h.model.is_empty() {
@@ -865,10 +874,11 @@ impl Engine {
                 task.allowance = h.allowance;
                 task.last_activity_at = h.last_activity_at.unwrap_or(MIN).min(now);
                 task.turn_open = h.turn_open;
-                task.speed = speed::hydrate_codex(&task.path, &task.model, now);
+                task.active_turn = h.active_turn;
+                task.speed = speed::hydrate_codex(&task.path, &task.session_id, &task.model, now);
                 if let Some(usage) = &h.usage {
                     let mut snapshot = usage.to_snapshot();
-                    snapshot.model = task.model.clone();
+                    snapshot.model = h.usage_model;
                     snapshot.workspace = task.workspace.clone();
                     task.allowance.apply(&mut snapshot);
                     task.price(&mut snapshot, &mut self.costs, &self.pricing);
@@ -1205,6 +1215,9 @@ impl Engine {
             Source::Codex => {
                 if restarted {
                     task.snapshot = None;
+                    task.model.clear();
+                    task.indexed_model.clear();
+                    task.active_turn.clear();
                     task.allowance = codex::Allowance::default();
                     task.last_activity_at = MIN;
                     task.last_usage_at = MIN;
@@ -1238,7 +1251,20 @@ impl Engine {
                         }
                         continue;
                     }
-                    if let Some(event) = speed::codex_event(line) { task.speed.observe(event); }
+                    if let Some(event) = speed::codex_event(line, &task.session_id) {
+                        if let speed::Event::Native(response) = &event {
+                            if !task.active_turn.is_empty() && !response.turn_id.is_empty()
+                                && task.active_turn != response.turn_id {
+                                continue;
+                            }
+                            if !response.model.is_empty() && task.model != response.model {
+                                task.model.clone_from(&response.model);
+                            }
+                            task.speed.observe(event);
+                            continue;
+                        }
+                        task.speed.observe(event);
+                    }
                     if let Some(record) = codex::parse_record(line, now) {
                         changed |= apply_codex(task, record, now, settings, &self.pricing, &mut self.costs, &mut self.attention_seq);
                         self.last_usage_at = self.last_usage_at.max(task.last_usage_at);
@@ -1455,6 +1481,15 @@ impl Engine {
                     status: self.status(t, now),
                     snapshot: t.snapshot.as_ref().map(|s| {
                         let mut s=s.clone();
+                        // A response can identify the current model before its
+                        // token_count arrives. Leave the billed snapshot intact.
+                        if t.source == Source::Codex {
+                            if !t.model.is_empty() && s.model != t.model {
+                                s.model.clone_from(&t.model);
+                            } else if s.model.is_empty() {
+                                s.model.clone_from(&t.indexed_model);
+                            }
+                        }
                         let speed=t.speed.reading(self.status(t,now));
                         s.average_tps=speed.value;s.average_tps_samples=speed.samples;
                         s.average_tps_at=speed.at;s.average_tps_basis=speed.basis;
@@ -1476,7 +1511,7 @@ impl Engine {
             })
             .collect();
         let account = self.account_view(now);
-        let display = self.display_snapshot(&keys, &account);
+        let display = self.display_snapshot(&tasks, &account);
         let overall_status = self.overall_status(&keys, display.as_ref(), now);
         View {
             revision: self.revision,
@@ -1490,8 +1525,8 @@ impl Engine {
         }
     }
 
-    fn display_snapshot(&self, keys: &[String], account: &AccountView) -> Option<Snapshot> {
-        let snapshots: Vec<&Snapshot> = keys.iter().filter_map(|k| self.tasks[k].snapshot.as_ref()).collect();
+    fn display_snapshot(&self, tasks: &[TaskView], account: &AccountView) -> Option<Snapshot> {
+        let snapshots: Vec<&Snapshot> = tasks.iter().filter_map(|t| t.snapshot.as_ref()).collect();
         if snapshots.is_empty() {
             return None;
         }
@@ -1502,7 +1537,7 @@ impl Engine {
             latest.active_tasks = snapshots.len();
             latest
         };
-        display.active_tasks = keys.len();
+        display.active_tasks = tasks.len();
         account.apply_to(&mut display);
         Some(display)
     }
@@ -1601,8 +1636,8 @@ fn codex_allowance<'a>(tasks: impl Iterator<Item = &'a Task>, official: Option<&
 fn apply_codex(task: &mut Task, record: codex::Record, now: i64, settings: &Settings, pricing: &pricing::Catalog, costs: &mut pricing::CostBook, seq: &mut u32) -> bool {
     match record {
         codex::Record::Context { model, workspace } => {
-            task.model = model;
-            task.workspace = workspace;
+            if !model.is_empty() { task.model = model; }
+            if !workspace.is_empty() { task.workspace = workspace; }
         }
         codex::Record::Progress(at) => {
             task.last_activity_at = task.last_activity_at.max(at.min(now));
@@ -2022,7 +2057,7 @@ mod account_tests {
         assert_eq!(view.tasks[0].status, "active");
         assert_eq!(view.account.codex.unwrap().weekly(), Some(95.0));
         assert_eq!(view.account.codex.unwrap().five_hour(), None);
-        let restored = codex::hydrate(&path, now + 2).unwrap();
+        let restored = codex::hydrate(&path, now + 2, &codex::session_id_from_path(&path)).unwrap();
         assert_eq!(restored.allowance.weekly(), Some(95.0));
         assert_eq!(restored.allowance.five_hour(), None);
         drop(writer);

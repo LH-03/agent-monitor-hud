@@ -120,6 +120,104 @@ fn attaching_during_any_turn_record_matches_an_uninterrupted_write() {
     }
 }
 
+fn native_line(at: i64, thread: &str, turn: &str, model: &str) -> String {
+    format!("{}\n", json!({
+        "type":"token_usage_record", "timestamp":time::utc_iso(at),
+        "payload":{"thread_id":thread,"turn_id":turn,"model":model,"response_id":format!("r-{at}"),
+            "usage":{"input_tokens":97,"output_tokens":3},
+            "thread_token_usage":{"input_tokens":97,"output_tokens":3,"total_tokens":100}}
+    }))
+}
+
+#[test]
+fn long_codex_turn_recovers_model_from_own_native_calls_without_double_counting() {
+    let (mut e, p, now) = isolated("long-model");
+    let file = path(&p, 1);
+    let id = codex::session_id_from_path(&file);
+    // A turn_context outside the reverse line budget, followed by ordinary
+    // per-call usage and a replayed record belonging to a different thread.
+    let body = header(now, 1, false)
+        + &event(now, "task_started", 0)
+        + "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\"}}\n"
+        + &"{\"type\":\"world_state\"}\n".repeat(8200)
+        + &native_line(now, &id, "turn1", "gpt-6.3-astra")
+        + &event(now, "token_count", 100)
+        + &native_line(now + 10, &id, "turn1", "  ")
+        + &native_line(now + 20, "another-thread", "turn1", "foreign")
+        + "{\"type\":\"event_msg\",\"payload\":{\"type\":\"raw_response_completed\",\"guardian\":{\"model\":\"codex-auto-review\"}}}\n";
+    fs::write(&file, body).unwrap();
+    e.full_scan(now + 30);
+    e.advance(now + 30);
+    let view = e.view(now + 30);
+    let s = view.tasks[0].snapshot.as_ref().unwrap();
+    assert_eq!(s.model, "gpt-6.3-astra");
+    assert_eq!(s.task_total, 100);
+    assert!(s.cost_usd.is_some());
+    assert_eq!(view.ledger.today_tokens, 100);
+}
+
+#[test]
+fn native_switch_refreshes_display_before_totals_and_keeps_previous_cost() {
+    let (mut e, p, now) = isolated("switch-model");
+    let file = path(&p, 1);
+    let id = codex::session_id_from_path(&file);
+    fs::write(&file, header(now, 1, false)
+        + &event(now, "task_started", 0)
+        + "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.2-sol\"}}\n"
+        + &event(now, "token_count", 100)).unwrap();
+    e.full_scan(now);
+    e.advance(now);
+    let before = e.view(now).ledger;
+    let response = native_line(now + 1000, &id, "turn1", "gpt-6.3-astra");
+    let split = response.len() / 2;
+    append(&file, &response[..split]);
+    e.poll_hot(now + 1100);
+    assert_eq!(e.view(now + 1100).tasks[0].snapshot.as_ref().unwrap().model, "gpt-6.2-sol");
+    append(&file, &response[split..]);
+    let restored = codex::hydrate(&file, now + 1000, &id).unwrap();
+    assert_eq!(restored.model, "gpt-6.3-astra");
+    assert_eq!(restored.usage_model, "gpt-6.2-sol");
+    append(&file, &native_line(now + 1200, "foreign", "turn1", "other"));
+    append(&file, &native_line(now + 1300, &id, "previous-turn", "stale"));
+    append(&file, "{\"type\":\"turn_context\",\"payload\":{\"model\":\" \"}}\n");
+    e.poll_hot(now + 1500);
+    e.advance(now + 1500);
+    let view = e.view(now + 1500);
+    assert_eq!(view.tasks[0].snapshot.as_ref().unwrap().model, "gpt-6.3-astra");
+    assert_eq!(view.tasks[0].workspace, "Review");
+    assert_eq!(view.ledger.today_tokens, before.today_tokens);
+    assert_eq!(view.ledger.today_cost, before.today_cost);
+    assert_eq!(e.tasks[&path_key(&file)].snapshot.as_ref().unwrap().model, "gpt-6.2-sol");
+    append(&file, &event(now + 1800, "token_count", 200));
+    e.poll_hot(now + 1900);
+    e.advance(now + 1900);
+    assert_eq!(e.tasks[&path_key(&file)].snapshot.as_ref().unwrap().model, "gpt-6.3-astra");
+    assert_eq!(e.ledger.view(now + 1900).today_tokens, 200);
+}
+
+#[test]
+fn attaching_after_a_turn_switch_keeps_display_and_cost_labels_separate() {
+    let (mut e, p, now) = isolated("switch-restart");
+    let file = path(&p, 1);
+    let id = codex::session_id_from_path(&file);
+    let log = header(now, 1, false)
+        + &event(now, "task_started", 0)
+        + &native_line(now, &id, "turn1", "gpt-6.2-sol")
+        + &event(now, "token_count", 100)
+        + &event(now + 10, "task_complete", 0)
+        + &event(now + 20, "task_started", 0).replace("turn1", "turn2")
+        + "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"cwd\":\"D:/Review\"}}\n"
+        + &native_line(now + 30, &id, "turn1", "late-old-response");
+    fs::write(&file, log).unwrap();
+    e.full_scan(now + 40);
+    e.advance(now + 40);
+    let view = e.view(now + 40);
+    assert_eq!(view.tasks[0].snapshot.as_ref().unwrap().model, "gpt-6.3-astra");
+    assert_eq!(view.display.as_ref().unwrap().model, "gpt-6.3-astra");
+    assert_eq!(e.tasks[&path_key(&file)].snapshot.as_ref().unwrap().model, "gpt-6.2-sol");
+    assert_eq!(view.ledger.today_tokens, 100);
+}
+
 #[test]
 fn dsh_recovers_a_partial_checkpoint_and_tracks_archives_without_restart() {
     let (mut e, p, n) = isolated("dsh");
@@ -274,6 +372,35 @@ fn notices_cannot_cross_clients_or_survive_task_number_reuse() {
 }
 
 #[test]
+fn indexed_model_is_display_only_and_cannot_override_a_local_response() {
+    let (mut e, p, n) = isolated("model-index");
+    let file = path(&p, 1);
+    let id = codex::session_id_from_path(&file);
+    let db = activity::Database::fixture(&p.codex_home.join("state_5.sqlite"));
+    db.query("CREATE TABLE threads(id TEXT, rollout_path TEXT, updated_at_ms INT, archived INT, thread_source TEXT, model TEXT)", |_| ()).unwrap();
+    let rollout = file.to_string_lossy().replace('\'', "''");
+    db.query(&format!("INSERT INTO threads VALUES('{id}','{rollout}',{n},0,'user','gpt-6.3-astra')"), |_| ()).unwrap();
+    fs::write(&file, header(n, 1, false) + &event(n, "task_started", 0) + &event(n, "token_count", 100)).unwrap();
+    e.full_scan(n);
+    e.advance(n);
+    let view = e.view(n);
+    let displayed = view.tasks[0].snapshot.as_ref().unwrap();
+    assert_eq!(displayed.model, "gpt-6.3-astra");
+    assert!(displayed.cost_usd.is_none());
+    assert!(e.tasks[&path_key(&file)].snapshot.as_ref().unwrap().model.is_empty());
+    let activity = e.tasks[&path_key(&file)].activity_reference();
+    db.query("UPDATE threads SET model = NULL", |_| ()).unwrap();
+    e.query_activity(n + 1);
+    assert!(e.view(n + 1).tasks[0].snapshot.as_ref().unwrap().model.is_empty());
+    assert_eq!(e.tasks[&path_key(&file)].activity_reference(), activity);
+    append(&file, &native_line(n + 50, &id, "turn1", "gpt-6.2-sol"));
+    e.poll_hot(n + 50);
+    db.query("UPDATE threads SET model = 'gpt-6.3-astra'", |_| ()).unwrap();
+    e.query_activity(n + 100);
+    assert_eq!(e.view(n + 100).tasks[0].snapshot.as_ref().unwrap().model, "gpt-6.2-sol");
+}
+
+#[test]
 fn user_visible_created_threads_own_workers_without_exposing_them() {
     let (_e, p, _now) = isolated("sqlite-activity");
     let db = p.home.join("threads.db");
@@ -289,7 +416,7 @@ fn user_visible_created_threads_own_workers_without_exposing_them() {
     assert_eq!(
         visible
             .iter()
-            .map(|(a, _)| a.session_id.as_str())
+            .map(|(a, _, _)| a.session_id.as_str())
             .collect::<Vec<_>>(),
         ["root", "user"]
     );

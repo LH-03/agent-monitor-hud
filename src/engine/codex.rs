@@ -220,6 +220,39 @@ fn visible_message(payload: &Value) -> bool {
         .is_some_and(|text| text.chars().any(|c| !c.is_whitespace()))
 }
 
+/// Native response metadata is emitted for each model call, even hours after
+/// turn_context. Only token_count supplies the accounting snapshot.
+#[derive(Debug, Default)]
+pub(crate) struct NativeUsage {
+    pub model: String,
+    pub turn_id: String,
+    pub response_id: String,
+    pub at: Option<i64>,
+    pub output: i64,
+    pub total_output: Option<i64>,
+}
+
+impl NativeUsage {
+    pub fn parse(root: &Value, session_id: &str) -> Option<Self> {
+        let p = root.get("payload")?;
+        // Forked rollouts can include a different thread's response history.
+        let thread = str_of(p, "thread_id").trim();
+        let owner = if thread.is_empty() { str_of(p, "session_id").trim() } else { thread };
+        if !owner.is_empty() && !session_id.is_empty() && !owner.eq_ignore_ascii_case(session_id) {
+            return None;
+        }
+        let usage = p.get("usage").filter(|v| v.is_object())?;
+        Some(Self {
+            model: str_of(p, "model").trim().to_owned(),
+            turn_id: str_of(p, "turn_id").to_owned(),
+            response_id: str_of(p, "response_id").to_owned(),
+            at: timestamp(root),
+            output: int(usage, "output_tokens").unwrap_or(0),
+            total_output: p.get("thread_token_usage").and_then(|u| int(u, "output_tokens")),
+        })
+    }
+}
+
 /// Whitelisted record parser. Lines that cannot affect identity, lifecycle,
 /// accounting, allowance or model/workspace are rejected before full parsing.
 pub fn parse_record(line: &[u8], now: i64) -> Option<Record> {
@@ -240,7 +273,7 @@ pub fn parse_record(line: &[u8], now: i64) -> Option<Record> {
     let kind = str_of(&root, "type");
     if kind == "turn_context" {
         return Some(Record::Context {
-            model: str_of(payload, "model").to_string(),
+            model: str_of(payload, "model").trim().to_owned(),
             workspace: leaf_name(str_of(payload, "cwd")),
         });
     }
@@ -297,30 +330,89 @@ pub fn parse_record(line: &[u8], now: i64) -> Option<Record> {
     }
 }
 
+/// Resolve the newest model preceding one position in the reverse read.
+/// A response wins over older context, but never over a newer turn boundary.
+#[derive(Default)]
+struct ModelAt {
+    response: Option<(String, String)>,
+    context: String,
+    closed: bool,
+}
+
+impl ModelAt {
+    fn needs_response(&self) -> bool {
+        !self.closed && self.response.is_none() && self.context.is_empty()
+    }
+
+    fn context(&mut self, model: &str) {
+        if !self.closed && self.context.is_empty() {
+            self.context = model.to_owned();
+        }
+    }
+
+    fn close(&mut self, turn: &str) {
+        if self.closed { return; }
+        if self.response.as_ref().is_some_and(|(id, _)| !id.is_empty() && !turn.is_empty() && id != turn) {
+            self.response = None;
+        }
+        self.closed = true;
+    }
+
+    fn resolve(self) -> String {
+        self.response.map(|(_, model)| model).unwrap_or(self.context)
+    }
+}
+
 /// Result of reading a rollout's bounded tail at discovery.
 #[derive(Debug, Default)]
 pub struct Hydration {
     pub usage: Option<Usage>,
+    pub usage_model: String,
     pub model: String,
     pub workspace: String,
     /// `(status, at)` of the most recent visible lifecycle event when it ended a turn.
     pub terminal: Option<(&'static str, i64)>,
     pub turn_open: bool,
+    pub active_turn: String,
     pub allowance: Allowance,
     pub last_activity_at: Option<i64>,
     pub length: u64,
 }
 
-pub fn hydrate(path: &Path, now: i64) -> std::io::Result<Hydration> {
+pub fn hydrate(path: &Path, now: i64, session_id: &str) -> std::io::Result<Hydration> {
     let mut h = Hydration::default();
     let mut lifecycle_seen = false;
+    // A restart can land between a new model's response and its token_count.
+    // Display the current model but price only the last settled usage.
+    let mut current = ModelAt::default();
+    let mut settled = ModelAt::default();
     h.length = jsonl::read_tail_reverse(path, 32 * 1024 * 1024, 8192, |line| {
+        if (current.needs_response() || (h.usage.is_some() && settled.needs_response()))
+            && contains(&line[..line.len().min(2048)], b"\"token_usage_record\"")
+            && let Ok(root) = serde_json::from_slice::<Value>(line)
+            && str_of(&root, "type") == "token_usage_record"
+        {
+            if let Some(n) = NativeUsage::parse(&root, session_id).filter(|n| !n.model.is_empty()) {
+                if current.needs_response() {
+                    current.response = Some((n.turn_id.clone(), n.model.clone()));
+                }
+                if h.usage.is_some() && settled.needs_response() {
+                    settled.response = Some((n.turn_id, n.model));
+                }
+            }
+            return true;
+        }
         let Some(record) = parse_record(line, now) else { return true };
         match &record {
-            Record::Started { at, .. } if !lifecycle_seen => {
-                lifecycle_seen = true;
-                h.last_activity_at.get_or_insert(*at);
-                h.turn_open = true;
+            Record::Started { at, turn_id } => {
+                current.close(turn_id);
+                if h.usage.is_some() { settled.close(turn_id); }
+                if !lifecycle_seen {
+                    lifecycle_seen = true;
+                    h.active_turn.clone_from(turn_id);
+                    h.last_activity_at.get_or_insert(*at);
+                    h.turn_open = true;
+                }
             }
             Record::Progress(at) => {
                 h.last_activity_at.get_or_insert(*at);
@@ -334,9 +426,8 @@ pub fn hydrate(path: &Path, now: i64) -> std::io::Result<Hydration> {
                 h.terminal = Some(("aborted", *at));
             }
             Record::Context { model, workspace } => {
-                if h.model.is_empty() {
-                    h.model = model.clone();
-                }
+                current.context(model);
+                if h.usage.is_some() { settled.context(model); }
                 if h.workspace.is_empty() {
                     h.workspace = workspace.clone();
                 }
@@ -353,8 +444,10 @@ pub fn hydrate(path: &Path, now: i64) -> std::io::Result<Hydration> {
             _ => {}
         }
         !(lifecycle_seen && h.usage.is_some() && h.allowance.available()
-            && !h.model.is_empty() && !h.workspace.is_empty())
+            && settled.closed && !h.workspace.is_empty())
     })?;
+    h.model = current.resolve();
+    h.usage_model = settled.resolve();
     Ok(h)
 }
 

@@ -14,51 +14,56 @@ pub type Official = super::codex::Allowance;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// The native CLI binary (avoids the cmd → node → codex chain of `codex.cmd`).
-fn codex_binary() -> Option<PathBuf> {
-    let appdata = std::env::var_os("APPDATA").map(PathBuf::from)?;
-    let npm = appdata
-        .join("npm")
-        .join(r"node_modules\@openai\codex\node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe");
-    if npm.exists() {
-        return Some(npm);
+/// Prefer the native CLI selected by the host, then Store and npm installs.
+/// Ignore relative PATH entries so a project cannot supply the helper.
+fn codex_binaries() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute()).map(|dir| dir.join("codex.exe")).filter(|p| p.is_file()));
     }
-    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
-    let bin = local.join(r"OpenAI\Codex\bin");
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in std::fs::read_dir(bin).ok()?.flatten() {
-        let exe = entry.path().join("codex.exe");
-        if let Ok(meta) = exe.metadata() {
-            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-            if newest.as_ref().is_none_or(|(t, _)| modified > *t) {
-                newest = Some((modified, exe));
-            }
-        }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let bin = PathBuf::from(local).join(r"OpenAI\Codex\bin");
+        let mut versions: Vec<_> = std::fs::read_dir(&bin).into_iter().flatten().flatten()
+            .map(|entry| entry.path().join("codex.exe"))
+            .filter_map(|exe| Some((exe.metadata().ok()?.modified().ok()?, exe))).collect();
+        versions.sort_unstable_by_key(|(at, _)| std::cmp::Reverse(*at));
+        candidates.extend(versions.into_iter().map(|(_, p)| p));
+        candidates.push(bin.join("codex.exe"));
     }
-    newest.map(|(_, p)| p)
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let npm = PathBuf::from(appdata).join(r"npm\node_modules\@openai\codex");
+        let vendor = r"vendor\x86_64-pc-windows-msvc\bin\codex.exe";
+        candidates.push(npm.join(r"node_modules\@openai\codex-win32-x64").join(vendor));
+        candidates.push(npm.join(vendor));
+    }
+    candidates
 }
 
 pub fn read(codex_home: PathBuf) -> Option<Official> {
-    let binary = codex_binary()?;
-    let mut child = Command::new(binary)
-        .args(["app-server", "--stdio"])
-        .env("CODEX_HOME", codex_home)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .ok()?;
+    // Stdio is the default, including on older CLIs that reject --stdio.
+    let mut child = codex_binaries().into_iter().find_map(|binary| {
+        if !binary.is_absolute() || !binary.is_file() { return None; }
+        Command::new(binary)
+            .arg("app-server")
+            .env("CODEX_HOME", &codex_home)
+            .env("CODEX_MONITOR_HUD_DISABLE_AUTO_START", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn().ok()
+    })?;
     let mut stdin = child.stdin.take()?;
     let stdout = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Ok(root) = serde_json::from_str::<Value>(&line) {
-                if matches!(root.get("id").and_then(Value::as_i64), Some(1 | 2)) {
-                    let done = root["id"] == 2;
-                    if tx.send(root).is_err() || done { return; }
-                }
+            if let Ok(root) = serde_json::from_str::<Value>(&line)
+                && matches!(root.get("id").and_then(Value::as_i64), Some(1 | 2))
+            {
+                let done = root["id"] == 2;
+                if tx.send(root).is_err() || done { return; }
             }
         }
     });
@@ -70,9 +75,11 @@ pub fn read(codex_home: PathBuf) -> Option<Official> {
         writeln!(stdin, "{init}").ok()?;
         stdin.flush().ok()?;
         let initialized = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?;
-        if initialized.get("result").is_none() { return None; }
-        writeln!(stdin, "{}", r#"{"method":"initialized","params":{}}"#).ok()?;
-        writeln!(stdin, "{}", r#"{"method":"account/rateLimits/read","id":2,"params":{}}"#).ok()?;
+        initialized.get("result")?;
+        let requests = br#"{"method":"initialized","params":{}}
+{"method":"account/rateLimits/read","id":2,"params":{}}
+"#;
+        stdin.write_all(requests).ok()?;
         stdin.flush().ok()?;
         let response = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?;
         parse(&response)
@@ -87,28 +94,19 @@ fn parse(root: &Value) -> Option<Official> {
         return None;
     }
     let result = root.get("result")?;
-    let limits = result.get("rateLimitsByLimitId").and_then(|m| m.get("codex")).filter(|v| v.is_object())
-        .or_else(|| result.get("rateLimits"))?;
-    if limits.get("limitId").and_then(Value::as_str).is_some_and(|id| !id.is_empty() && !id.eq_ignore_ascii_case("codex")) {
-        return None;
-    }
-    let mut official = Official { at: crate::util::time::now_ms(), weekly: None, five_hour: None };
-    for key in ["primary", "secondary"] {
-        let Some(window) = limits.get(key).filter(|w| w.is_object()) else { continue };
-        let (Some(used), Some(minutes)) = (
-            window.get("usedPercent").and_then(Value::as_f64),
-            window.get("windowDurationMins").and_then(Value::as_i64),
-        ) else {
-            continue;
-        };
-        let remaining = (100.0 - used).clamp(0.0, 100.0);
-        if (240..=360).contains(&minutes) {
-            official.five_hour = Some(remaining);
-        } else if minutes >= 10_080 {
-            official.weekly = Some(remaining);
-        }
-    }
-    (official.weekly.is_some() || official.five_hour.is_some()).then_some(official)
+    let legacy = result.get("rateLimits");
+    let limits = match result.get("rateLimitsByLimitId").and_then(Value::as_object) {
+        Some(buckets) if !buckets.is_empty() => buckets.iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case("codex"))
+            .map(|(_, value)| value)
+            .or_else(|| legacy.filter(|v| v.get("limitId").and_then(Value::as_str)
+                .is_some_and(|id| id.eq_ignore_ascii_case("codex"))))?,
+        _ => legacy?,
+    };
+    let mut reading = Official::parse(limits, crate::util::time::now_ms())?;
+    reading.reset_credits = result.pointer("/rateLimitResetCredits/availableCount")
+        .and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
+    Some(reading)
 }
 
 #[cfg(test)]
@@ -120,12 +118,20 @@ mod tests {
     fn reads_codex_bucket_and_keeps_missing_windows_unavailable() {
         let legacy = json!({"id":2,"result":{"rateLimits":{"primary":{"usedPercent":11,"windowDurationMins":300},"secondary":{"usedPercent":8,"windowDurationMins":10080}}}});
         let reading = parse(&legacy).unwrap();
-        assert_eq!((reading.five_hour, reading.weekly), (Some(89.0), Some(92.0)));
+        assert_eq!((reading.five_hour(), reading.weekly()), (Some(89.0), Some(92.0)));
         let mapped = json!({"id":2,"result":{"rateLimits":{"limitId":"gpt-reserve","primary":{"usedPercent":99,"windowDurationMins":300}},
             "rateLimitsByLimitId":{"codex":{"limitId":"codex","primary":{"usedPercent":25,"windowDurationMins":300},"secondary":null}}}});
         let reading = parse(&mapped).unwrap();
-        assert_eq!((reading.five_hour, reading.weekly), (Some(75.0), None));
+        assert_eq!((reading.five_hour(), reading.weekly()), (Some(75.0), None));
         assert!(parse(&json!({"id":2,"result":{"rateLimits":{"limitId":"gpt-reserve"}}})).is_none());
         assert!(parse(&json!({"id":2,"error":{"code":-1}})).is_none());
+        let reserve = json!({"primary":{"windowDurationMins":300,"usedPercent":99}});
+        assert!(parse(&json!({"id":2,"result":{"rateLimits":reserve, "rateLimitsByLimitId":{"gpt-reserve":reserve}}})).is_none());
+        let weekly = json!({"primary":{"windowDurationMins":10080,"usedPercent":0}});
+        let response = json!({"id":2, "result":{"rateLimits":reserve,
+            "rateLimitsByLimitId":{"codex":weekly, "gpt-reserve":reserve},
+            "rateLimitResetCredits":{"availableCount":2,"credits":[]}}});
+        let q = parse(&response).unwrap();
+        assert_eq!((q.weekly(),q.five_hour(),q.reset_credits),(Some(100.0),None,Some(2)));
     }
 }

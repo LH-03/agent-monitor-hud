@@ -68,13 +68,15 @@ impl Track {
 }
 
 /// One running effect on one element.
+type FlowTrack = (Vec<(f32, Color)>, Track, f32);
+
 #[derive(Clone, Debug)]
 pub struct Anim {
     start: f64,
     opacity: Option<Track>,
     scale: Option<Track>,
     glow: Option<(Color, f64, Track, f64)>,
-    flow: Option<(Vec<(f32, Color)>, Track, f32)>,
+    flow: Option<FlowTrack>,
     /// When the target keeps the residual glow/flow state after the timeline
     /// (WPF effects persist until the attention is reset).
     until: f64,
@@ -92,15 +94,15 @@ impl Anim {
     pub fn fx(&self, now: f64) -> Fx {
         let t = now - self.start;
         let mut fx = Fx::identity();
-        if let Some(track) = &self.opacity {
-            if let Some(v) = track.value(t) {
-                fx.opacity = v as f32;
-            }
+        if let Some(track) = &self.opacity
+            && let Some(v) = track.value(t)
+        {
+            fx.opacity = v as f32;
         }
-        if let Some(track) = &self.scale {
-            if let Some(v) = track.value(t) {
-                fx.scale = v as f32;
-            }
+        if let Some(track) = &self.scale
+            && let Some(v) = track.value(t)
+        {
+            fx.scale = v as f32;
         }
         if let Some((color, blur, track, base)) = &self.glow {
             let opacity = track.value(t).unwrap_or(*base);
@@ -251,8 +253,8 @@ pub fn agent(s: &Settings, recipe: Option<&Recipe>, now: f64, until: f64) -> Ani
     Anim {
         start: now,
         opacity: has("pulse").then(|| Track::AutoReverse { from: (1.0 - r.intensity * 0.42).max(0.5), to: 1.0, half: r.tempo_ms, repeat: reps }),
-        scale: has("breathe").then(|| Track::AutoReverse { from: 1.0, to: r.scale, half: r.tempo_ms, repeat: reps }),
-        glow: has("glow").then(|| (p.color, p.blur, Track::AutoReverse { from: p.minimum, to: p.peak, half: r.tempo_ms, repeat: reps }, p.minimum)),
+        scale: has("breathe").then_some(Track::AutoReverse { from: 1.0, to: r.scale, half: r.tempo_ms, repeat: reps }),
+        glow: has("glow").then_some((p.color, p.blur, Track::AutoReverse { from: p.minimum, to: p.peak, half: r.tempo_ms, repeat: reps }, p.minimum)),
         flow: has("flow").then(|| {
             (
                 flow_stops(&p),

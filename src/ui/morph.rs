@@ -52,13 +52,20 @@ pub struct Transition {
     pub from: Frame,
     pub from_radius: f32,
     pub old_alpha: f32,
-    pub started: i64,
+    pub started: Option<std::time::Instant>,
+    pub visible: Frame,
+    pub progress: f32,
     pub duration: f32,
 }
 
 impl Transition {
-    pub fn progress(&self, now: i64) -> f32 { ((now - self.started) as f32 / self.duration).clamp(0.0, 1.0) }
-    pub fn frame(&self, target: Frame, now: i64) -> Frame { blend(self.from, target, self.progress(now)) }
+    pub fn advance(&mut self, target: Frame, now: std::time::Instant) -> Frame {
+        let start = *self.started.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(start).as_secs_f32() * 1000.0;
+        self.progress = (elapsed / self.duration).clamp(0.0, 1.0);
+        self.visible = blend(self.from, target, self.progress);
+        self.visible
+    }
 }
 
 /// Paint the interpolated shell and crossfade its contents, without scaling glyphs.

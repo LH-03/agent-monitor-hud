@@ -33,7 +33,7 @@ pub fn read_inbox(dir: &Path) -> Vec<Incoming> {
     let Ok(entries) = std::fs::read_dir(dir) else { return items };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.extension().is_some_and(|e| e == "json") {
+        if path.extension().is_none_or(|e| e != "json") {
             continue;
         }
         let Some(stamp) = crate::util::fsx::stamp(&path) else { continue };
@@ -60,11 +60,19 @@ pub fn read_inbox(dir: &Path) -> Vec<Incoming> {
             crate::util::fsx::remove_quietly(&path);
             continue;
         }
+        let created_ms = root.get("created_at").and_then(Value::as_str)
+            .and_then(crate::util::time::parse_iso).unwrap_or(stamp.create_ms);
+        let task_number = root.get("task_number").and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
+        if root.get("task_number").is_some_and(|v| !v.is_null()) && task_number.is_none() {
+            crate::util::fsx::remove_quietly(&path);
+            continue;
+        }
         items.push(Incoming {
             path,
-            created_ms: stamp.create_ms,
+            created_ms,
             agent,
-            task_number: root.get("task_number").and_then(Value::as_u64).map(|n| n as u32),
+            task_number,
             message,
             animation: root.get("animation").cloned(),
         });
@@ -78,10 +86,10 @@ pub fn parse_recipe(node: &Value, fallback_color: &str) -> Option<Recipe> {
     let allowed = ["glow", "pulse", "breathe", "flow"];
     let mut layers: Vec<String> = Vec::new();
     for layer in obj.get("layers")?.as_array()? {
-        if let Some(name) = layer.as_str() {
-            if allowed.contains(&name) && !layers.iter().any(|l| l == name) && layers.len() < 4 {
-                layers.push(name.to_string());
-            }
+        if let Some(name) = layer.as_str()
+            && allowed.contains(&name) && !layers.iter().any(|l| l == name) && layers.len() < 4
+        {
+            layers.push(name.to_string());
         }
     }
     if layers.is_empty() {

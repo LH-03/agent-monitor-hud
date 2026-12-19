@@ -44,7 +44,7 @@ impl IncrementalReader {
         }
         let available = length - self.offset;
         let to_read = available.min(budget);
-        self.last_read_bytes = to_read;
+        self.last_read_bytes = 0;
         self.has_unread = available > to_read;
         if to_read == 0 {
             return Ok(restarted);
@@ -59,6 +59,7 @@ impl IncrementalReader {
                 break;
             }
             remaining -= read as u64;
+            self.last_read_bytes += read as u64;
             self.offset += read as u64;
             self.feed(&buffer[..read], &mut on_line);
         }
@@ -126,7 +127,9 @@ pub fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Calls `on_line` for complete records from the end of the file backwards,
 /// scanning at most `max_scan` bytes and `max_lines` records, until the
-/// callback returns `false`. Returns the file length at the time of reading.
+/// callback returns `false`. Return the offset just past the last newline.
+/// A writer can be in the middle of a record when the HUD attaches. Leave
+/// that suffix for the forward reader, even if it spans several blocks.
 pub fn read_tail_reverse(
     path: &Path,
     max_scan: u64,
@@ -138,9 +141,10 @@ pub fn read_tail_reverse(
     let earliest = length.saturating_sub(max_scan);
     let mut position = length;
     let mut buffer = vec![0u8; 64 * 1024];
-    // Bytes of the record currently being assembled, stored reversed-chunk wise.
+    // Append bytes backwards to avoid repeatedly copying a long tool result.
     let mut pending: Vec<u8> = Vec::new();
-    let mut discarding = false;
+    let mut complete_end = None;
+    let mut discarding = true;
     let mut lines = 0usize;
     let mut emit = |line: &[u8], lines: &mut usize| -> bool {
         let line = trim_cr(line);
@@ -170,21 +174,20 @@ pub fn read_tail_reverse(
                             break 'outer;
                         }
                     } else {
-                        let mut record = segment.to_vec();
-                        record.extend_from_slice(&pending);
-                        pending.clear();
-                        if !emit(&record, &mut lines) {
+                        pending.extend(segment.iter().rev());
+                        pending.reverse();
+                        if !emit(&pending, &mut lines) {
                             break 'outer;
                         }
+                        pending.clear();
                     }
                 } else {
-                    let mut record = segment.to_vec();
-                    record.extend_from_slice(&pending);
-                    pending = record;
+                    pending.extend(segment.iter().rev());
                 }
             }
             match newline {
                 Some(n) => {
+                    complete_end.get_or_insert(start + n as u64 + 1);
                     discarding = false;
                     end = n;
                     if lines >= max_lines {
@@ -198,15 +201,34 @@ pub fn read_tail_reverse(
     }
     // At the very beginning of the file the oldest partial record is complete.
     if position == 0 && !discarding && !pending.is_empty() && lines < max_lines {
+        pending.reverse();
         emit(&pending, &mut lines);
     }
-    Ok(length)
+    Ok(complete_end.unwrap_or(0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn attach_while_the_writer_is_inside_a_record() {
+        let path = std::env::temp_dir().join(format!("hud-midline-{}.jsonl", std::process::id()));
+        let first = format!("{}\r\n", "x".repeat(80_000));
+        let partial = "z".repeat(90_000);
+        std::fs::write(&path, format!("{first}{partial}")).unwrap();
+        let mut seen = Vec::new();
+        let offset = read_tail_reverse(&path, 1 << 20, 10, |s| { seen.push(s.to_vec()); true }).unwrap();
+        assert_eq!(offset as usize, first.len());
+        assert_eq!(seen, [first.trim_end().as_bytes()]);
+        let mut reader = IncrementalReader::at(offset);
+        reader.read_appended(&path, 1 << 20, |_| panic!("incomplete record")).unwrap();
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"end\n").unwrap();
+        reader.read_appended(&path, 1 << 20, |s| seen.push(s.to_vec())).unwrap();
+        assert_eq!(seen[1], format!("{partial}end").as_bytes());
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn incremental_and_tail() {

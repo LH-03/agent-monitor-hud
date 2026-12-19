@@ -62,10 +62,6 @@ pub fn load_deepseek_key(paths: &HudPaths) -> Option<String> {
     String::from_utf8(unprotect(&sealed)?).ok().filter(|k| !k.is_empty())
 }
 
-pub fn has_deepseek_key(paths: &HudPaths) -> bool {
-    key_path(paths).exists()
-}
-
 /// Last four characters, for "saved · …abcd" in settings.
 pub fn deepseek_key_hint(paths: &HudPaths) -> Option<String> {
     let key = load_deepseek_key(paths)?;
@@ -73,8 +69,11 @@ pub fn deepseek_key_hint(paths: &HudPaths) -> Option<String> {
     Some(tail)
 }
 
-pub fn clear_deepseek_key(paths: &HudPaths) {
-    fsx::remove_quietly(&key_path(paths));
+pub fn clear_deepseek_key(paths: &HudPaths) -> bool {
+    match std::fs::remove_file(key_path(paths)) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 #[cfg(test)]

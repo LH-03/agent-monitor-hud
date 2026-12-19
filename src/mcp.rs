@@ -19,6 +19,7 @@ struct Server {
     paths: HudPaths,
     agent: crate::engine::Source,
     sequence: u64,
+    guard: crate::engine::registry::QuotaGuard,
 }
 
 fn settings(paths: &HudPaths) -> Value {
@@ -42,6 +43,12 @@ fn clean(value: &Value, max: usize) -> String {
 
 fn registry(paths: &HudPaths) -> Value {
     let raw = fsx::read_text(&paths.registry_path()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let now = time::now_ms();
+    let raw = raw.filter(|doc| {
+        let Some(owner) = doc["owner"].as_str() else { return false };
+        doc["heartbeat_ms"].as_i64().is_some_and(|at| (0..crate::engine::registry::MAX_AGE_MS).contains(&now.saturating_sub(at)))
+            && control::hud_identity().as_deref() == Some(owner)
+    });
     let Some(raw) = raw else {
         return json!({"version": 0, "generated_at": "", "tasks": [], "quota_guard": {
             "state": "unavailable", "event": "unavailable", "should_alert": false,
@@ -78,6 +85,7 @@ fn registry(paths: &HudPaths) -> Value {
     };
     let percent = |v: &Value| v.as_f64().map(|p| p.clamp(0.0, 100.0));
     json!({
+        "age": (now - raw["heartbeat_ms"].as_i64().unwrap_or(now)) as f64 / 1000.0,
         "version": raw["version"].as_u64().unwrap_or(1),
         "generated_at": clean(&raw["generated_at"], 48),
         "tasks": tasks,
@@ -98,10 +106,10 @@ fn bounded_animation(value: &Value) -> Value {
     let allowed = ["glow", "pulse", "breathe", "flow"];
     let mut layers: Vec<&str> = Vec::new();
     for layer in obj.get("layers").and_then(Value::as_array).into_iter().flatten() {
-        if let Some(name) = layer.as_str().filter(|n| allowed.contains(n)) {
-            if !layers.contains(&name) && layers.len() < 4 {
-                layers.push(name);
-            }
+        if let Some(name) = layer.as_str().filter(|n| allowed.contains(n))
+            && !layers.contains(&name) && layers.len() < 4
+        {
+            layers.push(name);
         }
     }
     let num = |key: &str, min: f64, max: f64, fallback: f64| obj.get(key).and_then(Value::as_f64).map(|v| v.clamp(min, max)).unwrap_or(fallback);
@@ -219,7 +227,7 @@ fn tools() -> Value {
         },
         {
             "name": "monitor_hud_notify", "title": "Send a targeted HUD notice",
-            "description": "Opt-in: show a short notice card on the HUD for one matching task, labelled CODEX NOTICE or DEEPSEEK NOTICE by the calling agent. Check capabilities first and match task_number by agent, client and workspace. Expressive permission allows a bounded animation recipe.",
+            "description": "Opt-in: show a short notice card on the HUD for one matching task, labelled by the calling agent. Check capabilities first and match task_number by agent, client and workspace. Expressive permission allows a bounded animation recipe.",
             "inputSchema": {
                 "type": "object", "required": ["message"], "additionalProperties": false,
                 "properties": {
@@ -257,8 +265,8 @@ impl Server {
         json!({
             "ok": true,
             "hud_state": if running { "running" } else { "not_detected" },
-            "heartbeat_fresh": running,
-            "heartbeat_age_seconds": if running { json!(0.0) } else { Value::Null },
+            "heartbeat_fresh": running && reg["age"].is_number(),
+            "heartbeat_age_seconds": reg["age"],
             "monitoring_sources": {
                 "desktop_openai": s["sessionSources"]["desktop"].as_bool() != Some(false),
                 "vscode_openai": s["sessionSources"]["vscode"].as_bool() != Some(false),
@@ -281,7 +289,7 @@ impl Server {
         json!({
             "enabled": permission != "off",
             "permission": permission,
-            "identity": "Every notice is visibly labelled CODEX or DEEPSEEK according to the calling agent.",
+            "identity": "Each notice identifies its calling agent and goes only to a task from that agent.",
             "targeting": "Match the current task to active_tasks by agent, workspace, client and profile, then pass task_number. If ambiguous, ask the user. Do not rely on another conversation's memory.",
             "limits": {"plain_text_characters": 160, "animation_layers": 4, "no_links_or_rich_text": true, "no_executable_code": true},
             "active_tasks": reg["tasks"],
@@ -289,7 +297,7 @@ impl Server {
         })
     }
 
-    fn control(&self, action: &str) -> (String, &'static str) {
+    fn control(&self, action: &str) -> (bool, &'static str) {
         let command = match action {
             "open_settings" => "open-settings",
             "show" => "show",
@@ -297,12 +305,13 @@ impl Server {
             "pause" => "pause",
             _ => "passthrough-off",
         };
-        if matches!(command, "open-settings" | "show" | "passthrough-off") {
+        let sent = if matches!(command, "open-settings" | "show" | "passthrough-off") {
             fsx::remove_quietly(&control::manual_exit_marker(&self.paths));
-            control::ensure_running(Some(command));
+            control::ensure_running(Some(command))
         } else {
-            control::send_command(command);
-        }
+            control::send_command(command)
+        };
+        if !sent { return (false, "No running Agent Monitor HUD acknowledged this command."); }
         let message = match action {
             "open_settings" => "Agent Monitor HUD settings opened locally.",
             "show" => "Agent Monitor HUD is visible.",
@@ -310,12 +319,12 @@ impl Server {
             "pause" => "Agent Monitor HUD pause toggled.",
             _ => "Agent Monitor HUD mouse click-through disabled.",
         };
-        (action.to_string(), message)
+        (true, message)
     }
 
     fn notify(&mut self, args: &Value) -> Value {
         let permission = permission(&self.paths);
-        let number = args["task_number"].as_u64().map(|n| n as u32);
+        let number = args["task_number"].as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
         let fail = |message: &str| {
             result(json!({"ok": false, "queued": false, "permission": permission, "target_task_number": number, "message": message}), message.into(), true)
         };
@@ -327,14 +336,18 @@ impl Server {
             return fail("A non-empty plain-text message is required.");
         }
         let reg = registry(&self.paths);
-        let tasks = reg["tasks"].as_array().cloned().unwrap_or_default();
-        if tasks.is_empty() {
-            return fail("No visible HUD task is available for this notice.");
+        if args.get("task_number").is_some() && number.is_none() {
+            return fail("Invalid task number.");
         }
-        if let Some(n) = number {
-            if !tasks.iter().any(|t| t["task_number"].as_u64() == Some(n as u64)) {
-                return fail(&format!("HUD task #{n} is not currently visible; refresh capabilities before notifying."));
-            }
+        let mut matches = reg["tasks"].as_array().into_iter().flatten()
+            .filter(|t| t["agent"] == self.agent.agent_name())
+            .filter_map(|t| u32::try_from(t["task_number"].as_u64()?).ok())
+            .filter(|n| number.is_none_or(|wanted| wanted == *n));
+        let Some(number) = matches.next() else {
+            return fail("No live matching HUD task. Refresh capabilities before notifying.");
+        };
+        if matches.next().is_some() {
+            return fail("Multiple matching tasks. Specify the intended visible task number.");
         }
         self.sequence += 1;
         let payload = json!({
@@ -350,9 +363,8 @@ impl Server {
             "animation": if permission == "expressive" { bounded_animation(&args["animation"]) } else { Value::Null },
         });
         let name = format!("notice-{}-{}-{}.json", time::now_ms(), std::process::id(), self.sequence);
-        let _ = fsx::write_atomic(&self.paths.notifications_dir().join(name), payload.to_string().as_bytes());
-        if std::env::var("CODEX_MONITOR_HUD_DISABLE_AUTO_START").as_deref() != Ok("1") {
-            control::ensure_running(None);
+        if fsx::write_atomic(&self.paths.notifications_dir().join(name), payload.to_string().as_bytes()).is_err() {
+            return fail("Could not write the local HUD notification queue.");
         }
         let text = "Agent Monitor HUD notice queued.";
         result(json!({"ok": true, "queued": true, "permission": permission, "target_task_number": number, "message": text}), text.into(), false)
@@ -370,8 +382,8 @@ impl Server {
             _ => None,
         };
         if let Some(action) = action {
-            let (action, message) = self.control(action);
-            return Ok(result(json!({"ok": true, "action": action, "message": message}), message.into(), false));
+            let (ok, message) = self.control(action);
+            return Ok(result(json!({"ok": ok, "action": action, "message": message}), message.into(), !ok));
         }
         let pretty = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_default();
         match name {
@@ -380,7 +392,10 @@ impl Server {
                 Ok(result(v.clone(), pretty(&v), false))
             }
             "monitor_hud_quota_guard" => {
-                let v = registry(&self.paths)["quota_guard"].clone();
+                let mut v = registry(&self.paths)["quota_guard"].clone();
+                let (event, alert) = self.guard.observe(v["state"].as_str().unwrap_or("unavailable"));
+                v["event"] = json!(event);
+                v["should_alert"] = json!(alert);
                 Ok(result(v.clone(), pretty(&v), false))
             }
             "monitor_hud_notification_capabilities" => {
@@ -465,7 +480,7 @@ pub fn run() -> i32 {
             }
         }
     });
-    let mut server = Server { paths: paths.clone(), agent: crate::engine::Source::Codex, sequence: 0 };
+    let mut server = Server { paths: paths.clone(), agent: crate::engine::Source::Codex, sequence: 0, guard: Default::default() };
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -478,10 +493,10 @@ pub fn run() -> i32 {
             Ok(request) => server.handle(&request),
             Err(error) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": error.to_string()}})),
         };
-        if let Some(response) = response {
-            if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
-                break;
-            }
+        if let Some(response) = response
+            && (writeln!(stdout, "{response}").is_err() || stdout.flush().is_err())
+        {
+            break;
         }
     }
     done.store(true, Ordering::Relaxed);

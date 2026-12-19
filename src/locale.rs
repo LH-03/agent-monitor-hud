@@ -49,10 +49,10 @@ impl Catalog {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-                if path.extension().is_some_and(|e| e == "json") && !matches!(stem, "zh-CN" | "en" | "symbols") {
-                    if let Ok(text) = fsx::read_text(&path) {
-                        extra.insert(stem.to_string(), Arc::new(Locale::parse(&text)));
-                    }
+                if path.extension().is_some_and(|e| e == "json") && !matches!(stem, "zh-CN" | "en" | "symbols")
+                    && let Ok(text) = fsx::read_text(&path)
+                {
+                    extra.insert(stem.to_string(), Arc::new(Locale::parse(&text)));
                 }
             }
         }

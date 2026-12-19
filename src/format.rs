@@ -12,6 +12,56 @@ pub struct Metric {
     pub value: String,
 }
 
+/// Standard plan windows keep the familiar compact labels. Preserve any
+/// other duration instead of relabelling it as five hours or one week.
+pub fn quota_label(minutes: Option<u32>, loc: &Locale) -> String {
+    match minutes {
+        Some(crate::engine::quota::FIVE_HOURS) => loc.get("quotaShortFiveHour").to_string(),
+        Some(crate::engine::quota::WEEK) => loc.get("quotaShortWeek").to_string(),
+        Some(n) if n % 1440 == 0 => format!("{}d", n / 1440),
+        Some(n) if n % 60 == 0 => format!("{}h", n / 60),
+        Some(n) => format!("{n}m"),
+        None => loc.get("quotaOther").into(),
+    }
+}
+
+pub fn credit_value(credits: crate::engine::quota::Credits, loc: &Locale) -> String {
+    use crate::engine::quota::Credits;
+    match credits {
+        Credits::Unlimited => loc.get("quotaUnlimited").into(),
+        Credits::Available => loc.get("quotaAvailable").into(),
+        Credits::Amount(n) if n.fract() == 0.0 => format!("{n:.0}"),
+        Credits::Amount(n) => format!("{n:.2}"),
+    }
+}
+
+pub fn codex_details(q: &crate::engine::quota::Allowance, loc: &Locale) -> String {
+    use crate::engine::quota::Spending;
+    let mut parts = Vec::new();
+    if q.spending_blocked { parts.push(loc.get("quotaSpendBlocked").to_string()); }
+    if let Some(credit) = q.credits {
+        parts.push(format!("{} {}", loc.get("quotaCredits"), credit_value(credit,loc)));
+    }
+    if let Some(limit) = q.individual {
+        let left = match limit {
+            Spending::Unlimited => loc.get("quotaUnlimited").into(),
+            Spending::Capped {remaining,..} => percent(remaining),
+        };
+        parts.push(format!("{} {left}",loc.get("quotaPersonal")));
+    }
+    if let Some(count) = q.reset_credits.filter(|n| *n > 0) {
+        parts.push(format!("{} {count}",loc.get("quotaResetsLeft")));
+    }
+    for w in q.windows.iter().flatten() {
+        if let Some(at) = w.reset_at {
+            let local = time::local_iso(at);
+            let when = local.get(5..16).unwrap_or(&local).replace('T', " ");
+            parts.push(format!("{} {}", quota_label(w.minutes,loc), loc.get("quotaResetsAt").replace("{0}", &when)));
+        }
+    }
+    parts.join(" · ")
+}
+
 const METRIC_ORDER: [&str; 15] = [
     "input", "cached", "cacheHitRate", "uncached", "output", "reasoning", "callTotal", "taskTotal", "context", "model",
     "updated", "activeTasks", "weeklyRemaining", "fiveHourRemaining",
@@ -51,7 +101,7 @@ fn group_thousands(value: i64) -> String {
         out.push('-');
     }
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);

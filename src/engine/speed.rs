@@ -80,18 +80,23 @@ impl Tracker {
     pub fn observe(&mut self, event: Event) {
         match event {
             Event::Model(m) => self.model(&m),
-            Event::Boundary(start) => { self.boundary();self.response_started=start; },
+            Event::Boundary(start) => {
+                self.boundary();
+                self.response_started = start;
+                // A resumed thread can switch between a native client and
+                // one that only emits token_count. Prefer native per turn.
+                if start.is_some() { self.native_usage = false; }
+            }
             Event::Tool{id,running,at} => {
-                if running {
-                    if let Some(at)=at { self.tool_call_at=Some(self.tool_call_at.unwrap_or(at).max(at)); }
-                }
+                if running
+                    && let Some(at)=at { self.tool_call_at=Some(self.tool_call_at.unwrap_or(at).max(at)); }
                 if !id.is_empty() { self.tool(&id,running); }
                 if !running && self.tools.is_empty() && self.response_started.is_none() { self.response_started=at; }
             },
             Event::Commit{id,tokens,at,native,total} => {
                 if native {
-                    self.native_usage=true;
                     if id.is_empty() || self.responses.contains(&id) { return; }
+                    self.native_usage=true;
                     self.responses.push_back(id.clone());
                     while self.responses.len()>16 { self.responses.pop_front(); }
                 } else if self.native_usage || total.is_none() || total==self.last_total { return; }
@@ -142,7 +147,7 @@ impl Tracker {
     pub fn refresh(&mut self, now: i64) {
         if let Some(native)=self.native { self.published=native; return; }
         if self.published.value.is_some() && now-self.refreshed<REFRESH_MS { return; }
-        self.samples.retain(|s|now-s.at<WINDOW_MS);
+        self.samples.retain(|s|(-5_000..WINDOW_MS).contains(&now.saturating_sub(s.at)));
         self.published={
             let ms:i64=self.samples.iter().map(|s|s.ms).sum();
             let tokens:i64=self.samples.iter().map(|s|s.tokens).sum();
@@ -200,6 +205,19 @@ mod tests {
         assert!((t.raw().value.unwrap()-1200000.0/12200.0).abs()<1e-8);assert_eq!(t.raw().samples,2);
         assert!(codex_event(br#"{"type":"response_item","payload":{"type":"message","content":[{"text":"private"}]}}"#).is_none());
         assert!(codex_event(br#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution"},"completed_at_ms":23000}}"#).is_none());
+    }
+    #[test]
+    fn legacy_turn_after_native_usage_still_records_speed() {
+        let mut t = Tracker::default();
+        t.observe(Event::Boundary(Some(1000)));
+        t.observe(Event::Commit{id:"a".into(),tokens:100,at:2000,native:true,total:Some(100)});
+        t.observe(Event::Boundary(None));
+        t.observe(Event::Boundary(Some(10_000)));
+        t.observe(Event::Commit{id:String::new(),tokens:150,at:11_950,native:true,total:Some(250)});
+        t.observe(Event::Commit{id:"usage:250".into(),tokens:150,at:12_000,native:false,total:Some(250)});
+        t.refresh(12_001);
+        assert_eq!(t.raw().samples, 2);
+        assert!((t.raw().value.unwrap()-250.0/3.0).abs()<1e-8);
     }
     #[test]
     fn codex_counts_tool_arguments_but_not_tool_execution() {

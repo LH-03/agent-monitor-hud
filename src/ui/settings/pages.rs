@@ -121,6 +121,7 @@ pub struct Ui<'a> {
     /// DeepSeek balance line ("¥23.50 · 00:57") or the last error.
     pub balance_status: &'a str,
     pub codex_quota: &'a str,
+    pub codex_details: &'a str,
     pub antigravity_quota: &'a str,
 }
 
@@ -710,7 +711,7 @@ fn alerts(ui: &Ui, b: &mut Builder) -> El {
 
 fn source_row(ui: &Ui, b: &mut Builder, path: &'static [&'static str], icon: &str, color: &str, fill: bool, label: &str) -> El {
     let rgb = &color[3..];
-    let background = if path == &["sessionSources", "desktop"] { c(hud::DARK_SOURCE_BADGE) } else { c(&format!("#14{rgb}")) };
+    let background = if path == ["sessionSources", "desktop"] { c(hud::DARK_SOURCE_BADGE) } else { c(&format!("#14{rgb}")) };
     let brand = hud::is_filled_brand(icon);
     let badge = El::border(background, Paint::None, 0.0, 7.0)
         .w(26.0)
@@ -737,7 +738,7 @@ fn agents(ui: &Ui, b: &mut Builder) -> El {
             source_row(ui, b, &["sessionSources", "deepSeekCli"], hud::ICON_DEEPSEEK, hud::CODEX_CLI_COLOR, false, "sourceDeepSeekCliOption"),
             row(ui.t("codexQuotaRow"), ui.opt("codexQuotaSourceHint"), Some(text(ui.codex_quota, 12.5, 400, MUTED))),
         ],
-        None,
+        (!ui.codex_details.is_empty()).then(|| ui.codex_details.to_string()),
     );
     let key_row = match ui.key_hint {
         Some(hint) => {

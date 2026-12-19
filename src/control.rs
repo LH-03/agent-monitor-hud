@@ -9,7 +9,7 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetProcessTimes, OpenMutexW, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZATION_SYNCHRONIZE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA};
 use windows::core::HSTRING;
 
 /// Optional suffix (CODEX_MONITOR_HUD_INSTANCE) so a test instance can run
@@ -89,8 +89,23 @@ pub fn send_command(command: &str) -> bool {
             2000,
             Some(&mut result),
         )
-        .0 != 0
+        .0 != 0 && result != 0
     }
+}
+
+/// The command window and process creation time identify one actual HUD
+/// lifetime. A leftover registry (even from a reused PID) is not live.
+pub fn hud_identity() -> Option<String> {
+    let mut pid = 0;
+    unsafe {
+        let hwnd = FindWindowW(&main_class(), None).ok()?;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    process_identity(pid)
+}
+
+pub fn process_identity(pid: u32) -> Option<String> {
+    Some(format!("{pid}-{}", process_start_time(pid)?))
 }
 
 /// Starts the HUD detached from the caller's console and job, so it survives
@@ -111,23 +126,18 @@ pub fn launch_hud(args: &[&str]) -> bool {
 }
 
 /// Launches the HUD unless it runs; when it runs, forwards `command`.
-pub fn ensure_running(command: Option<&str>) {
-    if hud_running() {
-        if let Some(command) = command {
-            for _ in 0..20 {
-                if send_command(command) {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
+pub fn ensure_running(command: Option<&str>) -> bool {
+    if !hud_running() && !launch_hud(&["--managed"]) { return false; }
+    let Some(command) = command else { return true };
+    // The instance mutex exists before the command window is ready. Wait
+    // only for startup, never retry a timed-out command that may still run.
+    for _ in 0..30 {
+        if unsafe { FindWindowW(&main_class(), None) }.is_ok() {
+            return send_command(command);
         }
-        return;
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    let mut args = vec!["--managed"];
-    if command == Some("open-settings") {
-        args.push("--open-settings");
-    }
-    launch_hud(&args);
+    false
 }
 
 pub fn manual_exit_marker(paths: &HudPaths) -> std::path::PathBuf {
@@ -144,7 +154,7 @@ fn process_start_time(pid: u32) -> Option<u64> {
         let mut code = 0u32;
         let alive = windows::Win32::System::Threading::GetExitCodeProcess(handle, &mut code).is_ok() && code == 259;
         let _ = CloseHandle(handle);
-        (ok && alive).then(|| ((create.dwHighDateTime as u64) << 32) | create.dwLowDateTime as u64)
+        (ok && alive).then_some(((create.dwHighDateTime as u64) << 32) | create.dwLowDateTime as u64)
     }
 }
 

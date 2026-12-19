@@ -19,7 +19,9 @@ One executable, `AgentMonitorHUD.exe` (no .NET, Node.js, PowerShell or WebView a
 | *(default)* | The HUD. Single instance (`Local\AgentMonitorHUD` mutex); a second launch forwards its request (`--open-settings`, `show`, …) to the running instance and exits. |
 | `mcp` | STDIO MCP server for Codex. Tiny, no GUI; starts the HUD if it is not running. |
 | `render-preview <dir> [scenes]` | Off-screen PNG renders of synthetic states (visual regression checks). |
-| `dump` | Prints the engine's current view as JSON (diagnostics). |
+| `dump` | Prints a text snapshot for local diagnostics. |
+| `account-check codex` | Queries available 5-hour and weekly percentages through the local Codex client. |
+| `render-preview <dir> quota-review` | Compares six synthetic allowance cases across the three HUD styles. |
 
 Threads in the HUD: the UI thread (windows, layout, Direct2D rendering), one watcher thread
 (`ReadDirectoryChangesW`) and one engine thread (discovery, incremental parsing, lifecycle). The
@@ -41,15 +43,19 @@ tight and a fully spread layout; type never scales and the bubble never reflows 
 ### Codex
 
 - `~/.codex/sessions/**.jsonl` (and the optional isolated `~/.codex-deepseek` profile): only
-  `token_count`, lifecycle events and `turn_context` (model, workspace leaf) are parsed; titles come
+  counters, response timing, lifecycle events and model/workspace metadata are extracted. Titles come
   from `session_index.jsonl`.
 - The newest Codex account reading supplies all available windows together. A weekly-only
-  plan clears an older 5-hour reading throughout the HUD and allowance guard. The
+  plan clears an older 5-hour reading throughout the HUD and allowance guard. Windows
+  are classified by their reported duration. Reset times expire only the affected window.
+  The [Codex protocol](https://learn.chatgpt.com/docs/app-server) also exposes credits and
+  personal spending limits, which are kept separate from timed percentages. The
   official local `codex app-server` read runs every 30 seconds during activity and every 2 minutes idle.
 - Incremental per-file offsets plus a recursive directory watch; a full scan only at start, on
   watcher overflow and every minute. Directory creation/moves also trigger discovery. The local
   activity index is queried every 2 seconds during activity and every 5 seconds idle, without relying
-  on database/WAL file timestamps. Partially written new headers retain a forward reader at byte zero.
+  on database/WAL file timestamps. The forward reader resumes at the last complete newline.
+  User-visible threads created by another task participate in normal discovery.
   File and index changes trigger discovery. Task activity comes from turn events, progress
   and usage records, so a settings write cannot revive an old conversation.
 - The spawn index links recent child threads to their top-level tasks. The HUD checks each child's
@@ -73,7 +79,7 @@ tight and a fully spread layout; type never scales and the bubble never reflows 
 - `~/.gemini/antigravity/conversation_summaries.db` and `conversations/<id>.db` are opened
   read-only with Windows SQLite. The HUD reads task summaries and step/generation metadata
   at the activity discovery cadence. It advances a response index only after a response
-  reaches a terminal state, so updates to in-flight records are picked up on a later poll.
+  reaches a terminal state. Each read also checks the latest counted row for in-place revisions.
 - Cached input, uncached input and output are separate counters. Context is estimated
   tokens relative to the app's auto-compaction limit. Actual account charges are unavailable.
 - Gemini 5-hour and weekly allowance comes from the desktop app's local quota-summary RPC.
@@ -91,7 +97,7 @@ tight and a fully spread layout; type never scales and the bubble never reflows 
 
 Everything lives in `%LOCALAPPDATA%\CodexMonitorHUD` (the 3.x folder name is kept so settings carry
 over): `settings.json`, the task registry, a per-day activity ledger (token counts per minute for
-the rhythm sparkline), `secrets\` (the DPAPI-protected key, if any) and `hud.log`.
+the rhythm sparkline), `price-checkpoints.json`, `secrets\` (the DPAPI-protected key, if any) and `hud.log`.
 
 ## Install layout
 

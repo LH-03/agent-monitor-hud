@@ -34,9 +34,9 @@ Memory rows cover the HUD process, excluding MCP helpers and agent applications.
 
 | Agent | Surfaces | Plan / balance |
 | --- | --- | --- |
-| **Codex** | Desktop, VS Code, CLI, optional isolated DeepSeek CLI profile | Weekly allowance and the 5-hour window when available |
+| **Codex** | Desktop, VS Code, CLI, optional isolated DeepSeek CLI profile | Reported allowance periods, credits and personal spending limits when available |
 | **DeepSeek Harness** | Desktop | API balance (optional, needs your API key) |
-| **Google Antigravity** | Antigravity 2 desktop app, local conversations | Gemini 5-hour and weekly allowance |
+| **Google Antigravity** | Antigravity 2 desktop app, local conversations | Available Gemini 5-hour and weekly windows |
 
 Every task carries a badge for its source.
 

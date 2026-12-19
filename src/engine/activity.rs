@@ -49,21 +49,25 @@ fn api() -> Option<&'static Api> {
     API.get_or_init(|| unsafe {
         let module = LoadLibraryExW(w!("winsqlite3.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
         macro_rules! sym {
-            ($name:literal) => {
-                std::mem::transmute(GetProcAddress(module, PCSTR(concat!($name, "\0").as_ptr()))?)
+            ($name:literal, $signature:ty) => {
+                // SQLite exports C functions. The signature at each binding
+                // must match the corresponding declaration in sqlite3.h.
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, $signature>(
+                    GetProcAddress(module, PCSTR(concat!($name, "\0").as_ptr()))?
+                )
             };
         }
         Some(Api {
-            open: sym!("sqlite3_open_v2"),
-            busy: sym!("sqlite3_busy_timeout"),
-            prepare: sym!("sqlite3_prepare_v2"),
-            step: sym!("sqlite3_step"),
-            text: sym!("sqlite3_column_text"),
-            int64: sym!("sqlite3_column_int64"),
-            blob: sym!("sqlite3_column_blob"),
-            bytes: sym!("sqlite3_column_bytes"),
-            finalize: sym!("sqlite3_finalize"),
-            close: sym!("sqlite3_close_v2"),
+            open: sym!("sqlite3_open_v2", Open),
+            busy: sym!("sqlite3_busy_timeout", Busy),
+            prepare: sym!("sqlite3_prepare_v2", Prepare),
+            step: sym!("sqlite3_step", Step),
+            text: sym!("sqlite3_column_text", ColText),
+            int64: sym!("sqlite3_column_int64", ColInt64),
+            blob: sym!("sqlite3_column_blob", ColBlob),
+            bytes: sym!("sqlite3_column_bytes", ColBytes),
+            finalize: sym!("sqlite3_finalize", Finalize),
+            close: sym!("sqlite3_close_v2", Close),
         })
     })
     .as_ref()
@@ -81,11 +85,21 @@ pub(super) struct Database {
 
 impl Database {
     pub fn open(path: &Path) -> Option<Self> {
+        Self::open_with_flags(path, OPEN_READONLY)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(path: &Path) -> Self {
+        assert!(path.starts_with(std::env::temp_dir()) && !path.exists());
+        Self::open_with_flags(path, 0x2 | 0x4).expect("create isolated SQLite fixture")
+    }
+
+    fn open_with_flags(path: &Path, flags: c_int) -> Option<Self> {
         let api = api()?;
         let path = CString::new(path.to_str()?).ok()?;
         let mut db = Self { api, handle: std::ptr::null_mut() };
         unsafe {
-            if (api.open)(path.as_ptr(), &mut db.handle, OPEN_READONLY, std::ptr::null()) != SQLITE_OK {
+            if (api.open)(path.as_ptr(), &mut db.handle, flags, std::ptr::null()) != SQLITE_OK {
                 return None;
             }
             (api.busy)(db.handle, 50);
@@ -167,7 +181,7 @@ pub(super) fn recent_user_sessions(database: &Path, cutoff_ms: i64, limit: usize
     // Include recently archived IDs even when Codex has moved the rollout
     // out of sessions. They can still have a visible row in the running HUD.
     let sql = format!(
-        "SELECT id, rollout_path, updated_at_ms, archived FROM threads WHERE thread_source = 'user'
+        "SELECT id, rollout_path, updated_at_ms, archived FROM threads WHERE thread_source IN ('user', 'agent_created_thread')
          AND updated_at_ms >= {cutoff_ms} ORDER BY updated_at_ms DESC LIMIT {}",
         limit.clamp(1, 256)
     );
@@ -196,7 +210,7 @@ pub(super) fn recent_workers(database: &Path, cutoff_ms: i64, limit: usize) -> O
          )
          SELECT r.id, r.rollout_path, r.updated_at_ms, w.id, w.rollout_path, w.updated_at_ms
          FROM lineage l JOIN workers w ON w.id = l.child JOIN threads r ON r.id = l.ancestor
-         WHERE r.thread_source = 'user' AND r.archived = 0",
+         WHERE r.thread_source IN ('user', 'agent_created_thread') AND r.archived = 0",
         limit.clamp(1, 256)
     );
     db.query(&sql, |row| Delegated {

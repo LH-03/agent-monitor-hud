@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.6.0 - Quota periods, task discovery and usage tracking
+
+- Show Codex quota periods as reported by the account, including single and nonstandard windows. Display credits, personal spending limits and reset credits separately when available. Clear expired readings and previous account data.
+- Detect Codex threads created on behalf of the user. Keep internal workers out of the task limit, recover partial log records and rescan after monitoring resumes. Improve discovery of the native Codex CLI on Windows.
+- Refresh archived and restored DeepSeek Harness tasks, keep CNY and USD balances separate and ignore outdated balance replies. Pick up revised usage records in Antigravity.
+- Correct daily totals across midnight and revise cost estimates when cache counts arrive late. Add DeepSeek V4.1 Flash 1214 and update peak pricing dates for 2027.
+- Keep Settings and its menus within the monitor work area, smooth out interrupted animations and refill available slots for separate bubbles.
+- Reject stale task notifications, report failed deliveries and protect existing settings and unrelated plugin files during installation, rollback and removal.
+
 ## 4.5.0 - Quota accuracy and task activity
 
 - Show only the quota windows in the latest Codex account reading. A weekly-only plan now clears the previous 5-hour reading in the HUD, Settings and allowance guard.

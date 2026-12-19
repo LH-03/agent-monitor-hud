@@ -41,6 +41,10 @@ fn account_check(source: &str) -> i32 {
     attach_console();
     let paths = paths::HudPaths::resolve();
     let result = match source {
+        "codex" => match engine::allowance::read(paths.codex_home) {
+            Some(q) => serde_json::json!({"ok":true, "five_hour":q.five_hour(), "weekly":q.weekly()}),
+            None => serde_json::json!({"ok":false,"error":"quota_unavailable"}),
+        },
         "dsh" => match secrets::load_deepseek_key(&paths).ok_or(engine::dsh_balance::Failure::Unauthorized).and_then(|key| engine::dsh_balance::fetch(&key)) {
             Ok(balance) => serde_json::json!({"ok":true,"balance":engine::dsh_balance::format(&balance)}),
             Err(_) => serde_json::json!({"ok":false,"error":"balance_unavailable"}),
@@ -94,7 +98,7 @@ fn dump_file(path: &str) -> i32 {
     let _ = writeln!(out, "identity found={} session={} client={:?} provider={:?} workspace={:?}", identity.found, identity.session_id, identity.client, identity.provider, identity.workspace);
     match engine::codex::hydrate(path, now) {
         Ok(h) => {
-            let _ = writeln!(out, "model={:?} workspace={:?} turn_open={} terminal={:?} weekly={:?} five_hour={:?}", h.model, h.workspace, h.turn_open, h.terminal.map(|(s, at)| (s, util::time::local_iso(at))), h.allowance.weekly, h.allowance.five_hour);
+            let _ = writeln!(out, "model={:?} workspace={:?} turn_open={} terminal={:?} weekly={:?} five_hour={:?}", h.model, h.workspace, h.turn_open, h.terminal.map(|(s, at)| (s, util::time::local_iso(at))), h.allowance.weekly(), h.allowance.five_hour());
             if let Some(usage) = &h.usage {
                 let s = usage.to_snapshot();
                 let _ = writeln!(out, "usage input={} cached={} uncached={} output={} reasoning={} call={} task={} ctx={:.1}% window={} ok={}", s.input, s.cached, s.uncached, s.output, s.reasoning, s.call_total, s.task_total, s.context_percent, s.context_window, s.accounting_ok());

@@ -227,16 +227,15 @@ fn workspace(metadata: &[u8]) -> String {
     let mut path = Vec::with_capacity(raw.len());
     let mut rest = raw.as_bytes();
     while let Some((&first, tail)) = rest.split_first() {
-        if first == b'%' {
-            if let Some(decoded) = tail
+        if first == b'%'
+            && let Some(decoded) = tail
                 .get(..2)
                 .and_then(|v| std::str::from_utf8(v).ok())
                 .and_then(|v| u8::from_str_radix(v, 16).ok())
-            {
-                path.push(decoded);
-                rest = &tail[2..];
-                continue;
-            }
+        {
+            path.push(decoded);
+            rest = &tail[2..];
+            continue;
         }
         path.push(first);
         rest = tail;
@@ -249,7 +248,7 @@ fn workspace(metadata: &[u8]) -> String {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Usage {
     uncached: i64,
     cached: i64,
@@ -296,8 +295,8 @@ struct Generation {
 }
 
 fn model_name(name: &str) -> &str {
-    if let Some((base, effort)) = name.strip_suffix(')').and_then(|s| s.rsplit_once(" (")) {
-        if [
+    if let Some((base, effort)) = name.strip_suffix(')').and_then(|s| s.rsplit_once(" ("))
+        && [
             "Minimal",
             "Low",
             "Medium",
@@ -310,9 +309,8 @@ fn model_name(name: &str) -> &str {
         ]
         .iter()
         .any(|tier| tier.eq_ignore_ascii_case(effort))
-        {
-            return base;
-        }
+    {
+        return base;
     }
     name
 }
@@ -339,10 +337,11 @@ fn generation(raw: &[u8]) -> Generation {
     }
 }
 
+type ResponseRow = (i64, i64, (Usage, i64, i64, i64));
+
 #[derive(Debug)]
 pub(crate) struct Reader {
-    cursor: i64,
-    gen_cursor: i64,
+    tail: Option<ResponseRow>,
     usage: Usage,
     last: Option<(Usage, i64, i64, i64)>,
     generation: Generation,
@@ -360,8 +359,7 @@ pub(crate) struct Reader {
 impl Default for Reader {
     fn default() -> Self {
         Self {
-            cursor: -1,
-            gen_cursor: -1,
+            tail: None,
             usage: Usage::default(),
             last: None,
             generation: Generation::default(),
@@ -390,10 +388,10 @@ impl Reader {
         // Pin all metadata queries to one SQLite read snapshot.
         db.query("BEGIN", |_| ())?;
         // Keep the summary-independent progress hints cheap and exclude full payloads.
-        let (step, kind, status, at) = db
+        let (kind, status, at) = db
             .query(
-                "SELECT idx, step_type, status, metadata FROM steps ORDER BY idx DESC LIMIT 1",
-                |r| (r.int(0), r.int(1), r.int(2), r.blob(3, step_time)),
+                "SELECT step_type, status, metadata FROM steps ORDER BY idx DESC LIMIT 1",
+                |r| (r.int(0), r.int(1), r.blob(2, step_time)),
             )?
             .pop()?;
         let (input, input_at) = db
@@ -422,28 +420,33 @@ impl Reader {
                     .unwrap_or(0);
             }
         }
-        if step < self.cursor {
-            // A rewritten/rolled back trajectory needs a new baseline.
-            self.cursor = -1;
-            self.gen_cursor = -1;
-            self.usage = Usage::default();
-            self.last = None;
-            self.generation = Generation::default();
-            *speed = super::speed::Tracker::default();
+        // Desktop can finish a step and fill its metadata in separate commits.
+        // Recheck one overlap row. Rebuild only if an already counted response
+        // changed, disappeared or rolled back. A running row stays unconsumed.
+        let load = |start: i64| db.query(&format!(
+            "SELECT idx, status, metadata FROM steps WHERE idx >= {start} AND step_type = 15 ORDER BY idx LIMIT 513"
+        ), |r| (r.int(0), r.int(1), r.blob(2, response)));
+        let mut calls = load(self.tail.map_or(0, |row| row.0))?;
+        let mut overlap = 0;
+        if let Some(previous) = self.tail {
+            if calls.first() == Some(&previous) {
+                overlap = 1;
+            } else {
+                calls = load(0)?;
+                self.tail = None;
+                self.usage = Usage::default();
+                self.last = None;
+                *speed = super::speed::Tracker::default();
+            }
         }
-        let calls = db.query(&format!(
-            "SELECT idx, status, metadata FROM steps WHERE idx > {} AND step_type = 15 ORDER BY idx LIMIT 512",
-            self.cursor
-        ), |r| (r.int(0), r.int(1), r.blob(2, response)))?;
-        if let Some((idx, generation)) = db.query(&format!(
-            "SELECT idx, data FROM gen_metadata WHERE idx > {} AND length(data) BETWEEN 1 AND 1048576
-             ORDER BY idx DESC LIMIT 1", self.gen_cursor
-        ), |r| (r.int(0), r.blob(1, generation)))?.pop() {
-            self.gen_cursor = idx;
-            self.generation = generation;
-        }
-        self.caught_up = calls.len() < 512;
-        for (idx, status, (call, model_enum, first_at, end_at)) in calls {
+        // The latest generation can also be updated without changing idx.
+        self.generation = db.query(
+            "SELECT data FROM gen_metadata WHERE length(data) BETWEEN 1 AND 1048576 ORDER BY idx DESC LIMIT 1",
+            |r| r.blob(0, generation)
+        )?.pop().unwrap_or_default();
+        self.caught_up = calls.len() < 513;
+        for row in calls.into_iter().skip(overlap).take(512) {
+            let (idx, status, (call, model_enum, first_at, end_at)) = row;
             // A running row can gain counters or completion timestamps in place.
             if !matches!(
                 status,
@@ -452,7 +455,7 @@ impl Reader {
                 self.caught_up = false;
                 break;
             }
-            self.cursor = idx;
+            self.tail = Some(row);
             if call.total() == 0 || end_at == 0 {
                 continue;
             }

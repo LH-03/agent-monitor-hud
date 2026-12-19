@@ -27,6 +27,16 @@ pub struct Reading {
     pub at: i64,
 }
 
+impl Reading {
+    pub fn live(mut self, now: i64) -> Option<Self> {
+        if !(-5_000..180_000).contains(&now.saturating_sub(self.at)) { return None; }
+        for window in [&mut self.five_hour, &mut self.weekly] {
+            if window.is_some_and(|w| w.reset_at.is_some_and(|at| at <= now)) { *window = None; }
+        }
+        (self.five_hour.is_some() || self.weekly.is_some()).then_some(self)
+    }
+}
+
 fn parse(body: &str, at: i64) -> Option<Reading> {
     let doc: Value = serde_json::from_str(body).ok()?;
     let groups = doc
@@ -52,7 +62,7 @@ fn parse(body: &str, at: i64) -> Option<Reading> {
         let remaining = bucket
             .get("remainingFraction")
             .or_else(|| bucket.pointer("/remaining/remainingFraction"))
-            .and_then(Value::as_f64);
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
         if let Some(remaining) = remaining.filter(|v| (0.0..=1.0).contains(v)) {
             let reset_at = bucket
                 .get("resetTime")
@@ -173,10 +183,10 @@ pub fn read(home: &Path) -> Option<Reading> {
             w!("/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"),
             &headers,
             request,
-        ) {
-            if let Some(reading) = parse(&body, time::now_ms()) {
-                return Some(reading);
-            }
+        )
+            && let Some(reading) = parse(&body, time::now_ms())
+        {
+            return Some(reading);
         }
     }
     None
@@ -185,6 +195,16 @@ pub fn read(home: &Path) -> Option<Reading> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weekly_only_and_expiry_do_not_create_a_short_window() {
+        let at = time::parse_iso("2026-11-24T12:00:00Z").unwrap();
+        let body = r#"{"groups":[{"buckets":[{"bucketId":"gemini-weekly","remaining":{"remainingFraction":"0.42","resetTime":"2026-11-24T12:00:30Z"}}]}]}"#;
+        let reading = parse(body,at).unwrap();
+        assert!(reading.five_hour.is_none());
+        assert_eq!(reading.weekly.unwrap().remaining,42.0);
+        assert!(reading.live(at+30_000).is_none());
+    }
 
     #[test]
     fn reads_only_gemini_quota_and_preserves_zero() {

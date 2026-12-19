@@ -118,6 +118,8 @@ pub enum Kind {
     Custom { custom: u32 },
 }
 
+type FlowFrame = (Vec<(f32, Color)>, f32, f32);
+
 /// Per-element visual effects resolved at draw time (animations).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fx {
@@ -125,7 +127,7 @@ pub struct Fx {
     pub scale: f32,
     pub glow: Option<(Color, f32, f32)>,
     /// (gradient stops along x, offset in widths, border thickness)
-    pub flow: Option<(Vec<(f32, Color)>, f32, f32)>,
+    pub flow: Option<FlowFrame>,
 }
 
 impl Fx {
@@ -577,10 +579,10 @@ fn grid_tracks(children: &mut [El], cols: &[Len], rows: &[Len], avail: (f32, f32
             }
         } else {
             let current: f32 = widths[c..c + span].iter().sum();
-            if d.0 > current {
-                if let Some(last) = (c..c + span).rev().find(|i| !matches!(cols[*i], Len::Px(_))) {
-                    widths[last] += d.0 - current;
-                }
+            if d.0 > current
+                && let Some(last) = (c..c + span).rev().find(|i| !matches!(cols[*i], Len::Px(_)))
+            {
+                widths[last] += d.0 - current;
             }
         }
     }
@@ -640,10 +642,10 @@ fn grid_tracks(children: &mut [El], cols: &[Len], rows: &[Len], avail: (f32, f32
             }
         } else {
             let current: f32 = heights[r..r + rspan].iter().sum();
-            if d.1 > current {
-                if let Some(last) = (r..r + rspan).rev().find(|i| !matches!(rows[*i], Len::Px(_))) {
-                    heights[last] += d.1 - current;
-                }
+            if d.1 > current
+                && let Some(last) = (r..r + rspan).rev().find(|i| !matches!(rows[*i], Len::Px(_)))
+            {
+                heights[last] += d.1 - current;
             }
         }
     }
@@ -807,10 +809,10 @@ pub fn arrange(el: &mut El, slot: Rect, ctx: &Ctx) {
         Kind::Text { text, font, layout, .. } => {
             // Re-layout at the arranged width so trimming/wrapping match.
             let needs = layout.as_ref().is_none_or(|(_, width)| (*width - rect.w).abs() > 0.01);
-            if needs {
-                if let Some(text_layout) = ctx.gfx.layout(text, font, rect.w.max(1.0), rect.h.max(1.0) * 4.0, ctx.scale) {
-                    *layout = Some((text_layout, rect.w));
-                }
+            if needs
+                && let Some(text_layout) = ctx.gfx.layout(text, font, rect.w.max(1.0), rect.h.max(1.0) * 4.0, ctx.scale)
+            {
+                *layout = Some((text_layout, rect.w));
             }
         }
         _ => {}

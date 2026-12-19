@@ -1,7 +1,7 @@
 //! Interactive settings samples use the real HUD builders, never user sessions.
 
 use crate::config::Settings;
-use crate::engine::{Notice, View, ledger::LedgerView};
+use crate::engine::{AccountView, Notice, Source, View, ledger::LedgerView};
 use crate::locale::Catalog;
 use crate::ui::{anim, gfx::Gfx, hud, layout, paint::{DrawState, Painter, mul}, style::{self, Role}};
 use layout::{El, Rect, Th};
@@ -19,8 +19,39 @@ pub struct Sample {
     quiet_started: i64,
 }
 
+/// Use the plan's periods, never the user's usage, balance or reset dates.
+fn example_account(account: &AccountView, now: i64) -> AccountView {
+    use crate::engine::quota::{Allowance, Credits, Spending, Window};
+    let codex = account.codex.map(|actual| {
+        let mut index = 0;
+        let windows = actual.windows.map(|w| w.map(|window| {
+            let remaining = [75.0, 80.0][index];
+            index += 1;
+            Window { remaining, minutes: window.minutes, reset_at: None }
+        }));
+        Allowance {
+            at: now, windows,
+            credits: actual.credits.map(|_| Credits::Amount(35.25)),
+            individual: actual.individual.map(|v| match v {
+                Spending::Unlimited => Spending::Unlimited,
+                Spending::Capped { .. } => Spending::Capped { remaining: 62.0, reset_at: None },
+            }),
+            ..Default::default()
+        }
+    });
+    let antigravity = account.antigravity.map(|q| {
+        use crate::engine::antigravity_quota::{Reading,Window};
+        Reading {
+            at: now, five_hour: q.five_hour.map(|_| Window { remaining: 95.0, reset_at: None }),
+            weekly: q.weekly.map(|_| Window { remaining: 99.0, reset_at: None }),
+        }
+    });
+    AccountView { codex, antigravity, ..Default::default() }
+}
+
 impl Sample {
-    pub fn build(gfx: &Gfx, catalog: &Catalog, settings: &Settings, kind: u8, width: f32, started: i64, now: i64) -> Self {
+    pub fn build(gfx: &Gfx, catalog: &Catalog, settings: &Settings, account: &AccountView, kind: u8, width: f32, playback: (i64, i64)) -> Self {
+        let (started, now) = playback;
         let loc = catalog.get(&settings.language);
         let sloc = catalog.settings_locale(&settings.language);
         let mut task = crate::ui::preview::synthetic(1, now);
@@ -34,15 +65,30 @@ impl Sample {
         second.source = crate::engine::Source::Dsh;
         second.client = "dsh-desktop";
         second.provider = "deepseek".into();
+        second.snapshot.as_mut().unwrap().model = "deepseek-flash".into();
         let mut display = task.snapshot.clone().unwrap();
         display.dsh_balance = Some("¥23.50".into());
-        display.dsh_balance_value = Some(23.5);
         let mut view = View {
             tasks: vec![task.clone(), second.clone()], display: Some(display),
             overall_status: "active", initial_scan_complete: true,
             ledger: LedgerView { today_tokens: 2_413_000, today_cost: Some(18.4), minutes: (0..60).map(|i| (i * 137 % 4000) as i64).collect() },
             ..Default::default()
         };
+        if kind == 0 {
+            view.account = example_account(account, now);
+            if !settings.sources.codex_account() { view.tasks.retain(|t| t.source != Source::Codex); }
+            if !settings.sources.deepseek_account() { view.tasks.retain(|t| t.source != Source::Dsh); }
+            if settings.sources.antigravity && (account.antigravity.is_some() || view.tasks.is_empty()) {
+                let mut agy = crate::ui::preview::synthetic(3, now);
+                agy.source = Source::Antigravity;
+                agy.client = "antigravity-desktop";
+                agy.provider = "google".into();
+                agy.snapshot.as_mut().unwrap().model = "Gemini".into();
+                view.tasks.push(agy);
+            }
+            if view.tasks.is_empty() { view.display = None; }
+            if let Some(s) = &mut view.display { s.active_tasks = view.tasks.len(); }
+        }
         if kind == 3 {
             view.overall_status = "idle";
             for task in &mut view.tasks { task.status = "idle"; task.started_at = now - 3_600_000; }
@@ -109,10 +155,10 @@ impl Sample {
 
     pub fn draw(&self, p: &mut Painter, gfx: &Gfx, rect: Rect, now: i64) {
         p.images.retain(|key, _| self.image.as_ref() == Some(key));
-        if let Some(key) = &self.image {
-            if !p.images.contains_key(key) && let Some(bitmap) = crate::ui::image::load(&p.target, key) {
-                p.images.insert(key.clone(), bitmap);
-            }
+        if let Some(key) = &self.image
+            && !p.images.contains_key(key) && let Some(bitmap) = crate::ui::image::load(&p.target, key)
+        {
+            p.images.insert(key.clone(), bitmap);
         }
         let elapsed = if self.quiet_started > 0 { now - self.quiet_started } else { 1600 };
         let mut motion = None;
@@ -143,5 +189,19 @@ impl Sample {
             p.target.SetTransform(&old);
             p.target.PopAxisAlignedClip();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weekly_preview_uses_only_a_synthetic_weekly_value() {
+        let payload=serde_json::json!({"primary":{"windowDurationMins":10080,"usedPercent":89,"resetsAt":500}});
+        let account = AccountView { codex:crate::engine::quota::Allowance::parse(&payload,1), ..Default::default() };
+        let sample = example_account(&account,22).codex.unwrap();
+        assert_eq!((sample.five_hour(),sample.weekly()),(None,Some(75.0)));
+        assert_eq!(sample.windows[0].unwrap().reset_at,None);
     }
 }

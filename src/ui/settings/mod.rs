@@ -100,6 +100,7 @@ pub struct SettingsWindow {
     key_hint: Option<String>,
     balance_status: String,
     codex_quota: String,
+    codex_details: String,
     antigravity_quota: String,
     sample: Option<preview::Sample>,
     sample_kind: u8,
@@ -157,8 +158,7 @@ impl SettingsWindow {
     pub fn flush(&mut self, app: &mut App) {
         self.set_focus(app, None);
         if self.save_pending {
-            app.save_settings();
-            self.save_pending = false;
+            self.persist(app);
         }
     }
 }
@@ -214,6 +214,7 @@ pub fn open(app: &mut App) {
         key_hint: crate::secrets::deepseek_key_hint(&app.paths),
         balance_status: String::new(),
         codex_quota: String::new(),
+        codex_details: String::new(),
         antigravity_quota: String::new(),
         sample: None,
         sample_kind: 0,
@@ -224,15 +225,14 @@ pub fn open(app: &mut App) {
     window.status = app.catalog.settings_locale(&app.settings.language).get("livePreview").to_string();
     window.sync_texts(app);
     window.refresh_pricing_status(app);
-    // Center on the HUD's monitor work area.
-    let monitor = super::app::monitor_for_window(window.surface.hwnd);
-    window.surface.refresh_dpi();
-    let scale = window.surface.scale;
-    let work = monitor.work;
-    window.size.0 = window.size.0.min((work.right - work.left) as f32 / scale - 24.0);
-    window.size.1 = window.size.1.min((work.bottom - work.top) as f32 / scale - 24.0);
-    let (w, h) = ((window.size.0 * scale) as i32, (window.size.1 * scale) as i32);
-    window.surface.pos = (work.left + (work.right - work.left - w) / 2, work.top + (work.bottom - work.top - h) / 2);
+    // A newly created hidden HWND starts at (0,0), which may be a
+    // different display and DPI from the HUD that opened it.
+    let work = app.hud_work_area();
+    unsafe {
+        let _ = SetWindowPos(window.surface.hwnd, None, work.left + 1, work.top + 1, 0, 0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    window.fit_to_screen(true);
     window.render(app);
     window.surface.show(true);
     unsafe {
@@ -371,14 +371,24 @@ impl SettingsWindow {
 
     // ------------------------------------------------------------ apply rules
 
+    fn persist(&mut self, app: &mut App) -> bool {
+        let saved = app.save_settings();
+        self.save_pending = !saved;
+        let loc = self.loc(app);
+        self.status = if saved {
+            format!("{}  {}", loc.get("savedAt"), time::local_hms(time::now_ms()))
+        } else {
+            loc.get("settingsSaveFailed").to_string()
+        };
+        self.status_tip.clear();
+        saved
+    }
+
     /// Every user change marks the look as custom, saves, and previews live.
     fn changed(&mut self, app: &mut App) {
         if self.tab == 1 { app.document["preset"] = Value::from("custom"); }
-        app.save_settings();
+        self.persist(app);
         self.render_app(app);
-        let loc = self.loc(app);
-        self.status = format!("{}  {}", loc.get("savedAt"), time::local_hms(time::now_ms()));
-        self.status_tip.clear();
         if self.tab == 4 && self.sample_open { self.replay_sample(); }
     }
 
@@ -491,7 +501,7 @@ impl SettingsWindow {
             TextKey::PickerHex | TextKey::ApiKey => return,
         }
         self.changed(app);
-        if let Some(status) = invalid_status {
+        if let Some(status) = invalid_status.filter(|_| !self.save_pending) {
             self.status = status;
         }
         if key == TextKey::PricingPath {
@@ -553,7 +563,7 @@ impl SettingsWindow {
             }
         }
         self.changed(app);
-        if let Some(status) = status {
+        if let Some(status) = status.filter(|_| !self.save_pending) {
             self.status = status;
         }
     }
@@ -605,21 +615,17 @@ impl SettingsWindow {
             }
         }
         app.document["preset"] = Value::from("custom");
-        // Live preview at frame rate; the disk write is coalesced.
-        config::normalize(&mut app.document, &app.catalog.languages());
-        app.apply_document();
-        self.render_app(app);
         if final_value {
-            app.save_settings();
-            self.save_pending = false;
-        } else if !self.save_pending {
+            self.persist(app);
+        } else {
+            config::normalize(&mut app.document, &app.catalog.languages());
+            app.apply_document();
+            self.status = self.loc(app).get("livePreview").to_string();
             self.save_pending = true;
-            unsafe {
-                SetTimer(Some(self.surface.hwnd), TIMER_SAVE, 250, None);
-            }
+            // Re-arming the same timer debounces the write while dragging.
+            unsafe { SetTimer(Some(self.surface.hwnd), TIMER_SAVE, 250, None); }
         }
-        let loc = self.loc(app);
-        self.status = format!("{}  {}", loc.get("savedAt"), time::local_hms(time::now_ms()));
+        self.render_app(app);
     }
 
     fn slider_fraction(&self, app: &App, key: SliderKey) -> f32 {
@@ -633,14 +639,16 @@ impl SettingsWindow {
         let loc = self.loc(app);
         match themes::import(std::path::Path::new(path), &app.paths.user_themes_dir()) {
             Ok(id) => {
+                app.clear_theme_images();
                 self.themes = themes::load_all(&app.paths.user_themes_dir());
                 if let Some(theme) = self.themes.iter().find(|t| t.id == id).cloned() {
                     themes::apply(&theme, &mut app.document);
-                    app.save_settings();
+                    if self.persist(app) {
+                        self.status = loc.get("themeImportSuccess").replace("{0}", &theme.display_name(&app.settings.language));
+                        self.status_tip = theme.source_path.to_string_lossy().to_string();
+                    }
                     self.render_app(app);
                     self.sync_texts(app);
-                    self.status = loc.get("themeImportSuccess").replace("{0}", &theme.display_name(&app.settings.language));
-                    self.status_tip = theme.source_path.to_string_lossy().to_string();
                 }
             }
             Err(error) => {
@@ -648,6 +656,10 @@ impl SettingsWindow {
                 self.status_tip = error;
             }
         }
+    }
+
+    fn toggle_expander(&mut self, key: ExpanderKey) {
+        if !self.expanded.remove(&key) { self.expanded.insert(key); }
     }
 
     fn click(&mut self, app: &mut App, id: u32) {
@@ -685,7 +697,10 @@ impl SettingsWindow {
             }
             Control::SecretSave => self.save_api_key(app),
             Control::SecretClear => {
-                crate::secrets::clear_deepseek_key(&app.paths);
+                if !crate::secrets::clear_deepseek_key(&app.paths) {
+                    self.status = self.loc(app).get("dshApiKeyRemoveFailed").to_string();
+                    return;
+                }
                 self.key_hint = None;
                 app.engine.send(crate::runtime::Command::DshKeyChanged);
                 self.status = self.loc(app).get("dshApiKeyRemoved").to_string();
@@ -698,7 +713,7 @@ impl SettingsWindow {
             Control::Close => {
                 self.set_focus(app, None);
                 if self.save_pending {
-                    app.save_settings();
+                    self.persist(app);
                 }
                 self.close();
             }
@@ -706,7 +721,7 @@ impl SettingsWindow {
                 self.set_focus(app, None);
                 app.document = config::defaults();
                 config::normalize(&mut app.document, &app.catalog.languages());
-                app.save_settings();
+                self.persist(app);
                 self.render_app(app);
                 self.sync_texts(app);
                 self.refresh_pricing_status(app);
@@ -724,13 +739,13 @@ impl SettingsWindow {
             }
             Control::Preset(theme_id) => {
                 self.set_focus(app, None);
-                if let Some(theme) = self.themes.iter().find(|t| t.id == theme_id).cloned() {
-                    if themes::validate(&theme.doc, theme.user).is_ok() {
-                        themes::apply(&theme, &mut app.document);
-                        app.save_settings();
-                        self.render_app(app);
-                        self.sync_texts(app);
-                    }
+                if let Some(theme) = self.themes.iter().find(|t| t.id == theme_id).cloned()
+                    && themes::validate(&theme.doc, theme.user).is_ok()
+                {
+                    themes::apply(&theme, &mut app.document);
+                    self.persist(app);
+                    self.render_app(app);
+                    self.sync_texts(app);
                 }
             }
             Control::Palette(name) => {
@@ -740,7 +755,7 @@ impl SettingsWindow {
                         json::set(&mut app.document, &["statusColors", key], Value::from(color));
                     }
                     app.document["statusPalette"] = Value::from(name);
-                    app.save_settings();
+                    self.persist(app);
                     self.render_app(app);
                     self.sync_texts(app);
                 }
@@ -749,18 +764,14 @@ impl SettingsWindow {
                 self.set_focus(app, None);
                 self.toggle_check(app, &key);
             }
-            Control::Expander(key) => {
-                if !self.expanded.remove(&key) {
-                    self.expanded.insert(key);
-                }
-            }
+            Control::Expander(key) => self.toggle_expander(key),
             Control::Swatch(target) => {
                 self.set_focus(app, None);
                 let current = self.text(target);
                 let owner = self.surface.hwnd;
                 self.picker = picker::Picker::open(app, owner, target, &current);
-                if self.picker.is_some() {
-                    self.texts.insert(TextKey::PickerHex, TextEdit::new(&self.picker.as_ref().unwrap().hex(), false, 16));
+                if let Some(picker) = self.picker.as_ref() {
+                    self.texts.insert(TextKey::PickerHex, TextEdit::new(&picker.hex(), false, 16));
                     unsafe {
                         let _ = EnableWindow(owner, false);
                     }
@@ -807,6 +818,7 @@ impl SettingsWindow {
     fn close(&mut self) {
         self.popup = None;
         self.tip.hide();
+        if let Some(edit) = self.texts.get_mut(&TextKey::ApiKey) { edit.set(""); }
         self.surface.hide();
     }
 
@@ -844,13 +856,27 @@ impl SettingsWindow {
             }).collect();
             if labels.is_empty() { loc.get(empty).to_string() } else { labels.join(" · ") + &updated(at) }
         };
-        self.codex_quota = quota(a.codex_five_hour_remaining, a.codex_weekly_remaining, a.codex_at, "codexQuotaNone");
+        self.codex_details.clear();
+        self.codex_quota = if !app.settings.sources.codex_account() || app.view.paused {
+            loc.get("quotaCheckPaused").to_string()
+        } else if let Some(q) = a.codex {
+            let windows: Vec<_> = q.windows.iter().flatten().map(|w|
+                format!("{} {}", crate::format::quota_label(w.minutes,&loc),crate::format::percent(w.remaining))
+            ).collect();
+            self.codex_details = crate::format::codex_details(&q, &loc);
+            let value = if windows.is_empty() { loc.get("quotaNoWindow").to_string() } else { windows.join(" · ") };
+            value + &updated(Some(q.at))
+        } else {
+            loc.get("codexQuotaNone").to_string()
+        };
         self.antigravity_quota = quota(
             a.antigravity.and_then(|q| q.five_hour.map(|w| w.remaining)),
             a.antigravity.and_then(|q| q.weekly.map(|w| w.remaining)),
             a.antigravity.map(|q| q.at), "antigravityQuotaNone",
         );
-        self.balance_status = if self.key_hint.is_none() {
+        self.balance_status = if !app.settings.sources.deepseek_account() || app.view.paused {
+            loc.get("accountRefreshPaused").to_string()
+        } else if self.key_hint.is_none() {
             loc.get("dshBalanceNoKey").to_string()
         } else if let Some(failure) = a.dsh_failure {
             loc.get(match failure {
@@ -882,29 +908,46 @@ impl SettingsWindow {
             key_hint: self.key_hint.as_deref(),
             balance_status: &self.balance_status,
             codex_quota: &self.codex_quota,
+            codex_details: &self.codex_details,
             antigravity_quota: &self.antigravity_quota,
             sample_kind: self.sample_kind,
             sample_open: self.sample_open,
         }
     }
 
+    fn fit_to_screen(&mut self, center: bool) {
+        let work = super::app::monitor_for_window(self.surface.hwnd).work;
+        self.surface.refresh_dpi();
+        let (size, zoom) = dialog_size(work, self.surface.dpi(), self.size);
+        self.size = size;
+        self.surface.zoom = zoom;
+        self.surface.refresh_dpi();
+        let w = (size.0 * self.surface.scale).ceil() as i32;
+        let h = (size.1 * self.surface.scale).ceil() as i32;
+        let (x, y) = if center {
+            (work.left + (work.right-work.left-w)/2, work.top + (work.bottom-work.top-h)/2)
+        } else { self.surface.pos };
+        self.surface.pos = keep_in_work_area(work, (x, y), (w, h));
+    }
+
     pub fn render(&mut self, app: &App) {
         if !self.surface.visible && self.surface.root.is_some() {
             return;
         }
-        self.surface.refresh_dpi();
+        self.fit_to_screen(false);
         self.refresh_account(app);
-        self.sample = self.sample_open.then(|| preview::Sample::build(&app.gfx, &app.catalog, &app.settings, self.sample_kind, (self.size.0 - 300.0).max(280.0), self.sample_started, time::now_ms()));
+        self.sample = self.sample_open.then(|| preview::Sample::build(&app.gfx, &app.catalog, &app.settings, &app.view.account,
+            self.sample_kind, (self.size.0 - 300.0).max(280.0), (self.sample_started, time::now_ms())));
         let env = Env { gfx: &app.gfx, catalog: &app.catalog, doc: &app.document, language: &app.settings.language, scale: self.surface.scale };
         let (root, builder) = build_tree(&env, &self.look(false));
         self.controls = builder.controls;
         self.text_ids = builder.text_ids;
         self.slider_ids = builder.slider_ids;
         self.surface.set_root_fixed(&app.gfx, root, self.size);
-        if let Some(root) = self.surface.root.as_mut() {
-            if let Some(page) = layout_page(root, &env, &mut self.scroll[self.tab]) {
-                self.page = page;
-            }
+        if let Some(root) = self.surface.root.as_mut()
+            && let Some(page) = layout_page(root, &env, &mut self.scroll[self.tab])
+        {
+            self.page = page;
         }
         self.update_text_scroll(app);
         self.paint(app);
@@ -999,7 +1042,7 @@ impl SettingsWindow {
         let viewport = El::new(Kind::Custom { custom: CUSTOM_VIEWPORT }).max_h(260.0).scroll_y().child(list);
         let card = El::border(widgets::c("#FEFFFFFF"), widgets::c("#260A84FF"), 1.0, 12.0).p(Th::all(4.0)).w(combo_rect.w).child(viewport);
         let root = El::new(Kind::Custom { custom: CUSTOM_ROOT }).child(card.m(Th::all(margin)));
-        popup.surface.refresh_dpi();
+        popup.surface.scale = self.surface.scale;
         popup.surface.set_root(&app.gfx, root, (2000.0, 2000.0));
         // Scroll the list inside its 260 px viewport.
         if let Some(r) = popup.surface.root.as_mut() {
@@ -1021,10 +1064,13 @@ impl SettingsWindow {
         }
         let scale = self.surface.scale;
         let (wx, wy) = self.surface.pos;
-        popup.surface.pos = (
-            wx + ((combo_rect.x - margin) * scale) as i32,
-            wy + ((combo_rect.y + combo_rect.h + 5.0 - margin) * scale) as i32,
-        );
+        let work = super::app::monitor_for_window(self.surface.hwnd).work;
+        let (width, height) = popup.surface.px_size();
+        let left = wx + ((combo_rect.x - margin) * scale) as i32;
+        let bottom = wy + ((combo_rect.y + combo_rect.h + 5.0 - margin) * scale) as i32;
+        let above = wy + ((combo_rect.y - 5.0 + margin) * scale) as i32 - height;
+        let y = if bottom + height > work.bottom && above >= work.top { above } else { bottom };
+        popup.surface.pos = keep_in_work_area(work, (left, y), (width, height));
         let custom = |p: &mut Painter, id: u32, rect: Rect| {
             if id == CUSTOM_ROOT {
                 let card = Rect { x: rect.x + margin, y: rect.y + margin, w: rect.w - margin * 2.0, h: rect.h - margin * 2.0 };
@@ -1049,10 +1095,10 @@ impl SettingsWindow {
     }
 
     fn on_message(&mut self, app: &mut App, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-        if let Some(picker) = self.picker.as_ref() {
-            if picker.surface.hwnd == hwnd {
-                return self.on_picker_message(app, msg, wp, lp);
-            }
+        if let Some(picker) = self.picker.as_ref()
+            && picker.surface.hwnd == hwnd
+        {
+            return self.on_picker_message(app, msg, wp, lp);
         }
         if hwnd != self.surface.hwnd {
             return None;
@@ -1060,14 +1106,10 @@ impl SettingsWindow {
         match msg {
             WM_TIMER => {
                 match wp.0 {
-                    TIMER_CARET => {
-                        if self.focus.is_some() {
-                            self.caret_on = !self.caret_on;
-                            self.paint(app);
-                            if self.picker.is_some() {
-                                self.render(app);
-                            }
-                        }
+                    TIMER_CARET if self.focus.is_some() => {
+                        self.caret_on = !self.caret_on;
+                        self.paint(app);
+                        if self.picker.is_some() { self.render(app); }
                     }
                     TIMER_TIP => self.show_tip(app),
                     TIMER_SAVE => {
@@ -1075,8 +1117,8 @@ impl SettingsWindow {
                             let _ = KillTimer(Some(hwnd), TIMER_SAVE);
                         }
                         if self.save_pending {
-                            app.save_settings();
-                            self.save_pending = false;
+                            self.persist(app);
+                            self.render(app);
                         }
                     }
                     TIMER_SAMPLE => {
@@ -1136,11 +1178,10 @@ impl SettingsWindow {
                             if edit.multiline {
                                 edit.insert("\n");
                             }
-                        } else if ch >= 32 && ch != 127 {
-                            if let Some(c) = char::from_u32(ch) {
+                        } else if ch >= 32 && ch != 127
+                            && let Some(c) = char::from_u32(ch) {
                                 edit.insert(&c.to_string());
                             }
-                        }
                     }
                     self.caret_on = true;
                     self.render(app);
@@ -1177,10 +1218,10 @@ impl SettingsWindow {
                 None
             }
             WM_KILLFOCUS => {
-                if let Some(key) = self.focus {
-                    if self.picker.is_none() {
-                        self.commit_text(app, key);
-                    }
+                if let Some(key) = self.focus
+                    && self.picker.is_none()
+                {
+                    self.commit_text(app, key);
                 }
                 None
             }
@@ -1199,7 +1240,7 @@ impl SettingsWindow {
                 }
                 Some(LRESULT(0))
             }
-            WM_DPICHANGED => {
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
                 self.surface.refresh_dpi();
                 self.surface.painter.reset_caches();
                 self.render(app);
@@ -1589,7 +1630,7 @@ impl SettingsWindow {
     // ----------------------------------------------------------- color picker
 
     fn on_picker_message(&mut self, app: &mut App, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-        let Some(picker) = self.picker.as_mut() else { return None };
+        let picker = self.picker.as_mut()?;
         match msg {
             WM_LBUTTONDOWN => {
                 let pt = lparam_point(lp);
@@ -1670,11 +1711,11 @@ impl SettingsWindow {
                 }
                 let pressed = std::mem::take(&mut self.pressed);
                 let target = self.picker.as_ref().and_then(|p| p.hit(pt)).and_then(|h| if let picker::Hit::Button(c) = h { Some(c) } else { None });
-                if let Some(control) = target {
-                    if self.picker.as_ref().is_some_and(|p| p.button_id(&control) == pressed) {
-                        let id = self.controls_insert_temp(control);
-                        self.click(app, id);
-                    }
+                if let Some(control) = target
+                    && self.picker.as_ref().is_some_and(|p| p.button_id(&control) == pressed)
+                {
+                    let id = self.controls_insert_temp(control);
+                    self.click(app, id);
                 }
                 if self.surface.visible {
                     self.render(app);
@@ -1788,11 +1829,11 @@ pub(super) fn draw_text_edit(p: &mut Painter, gfx: &super::gfx::Gfx, edit: &Text
             let mut count = 0u32;
             let _ = layout.HitTestTextRange(start, len, x0, y0, None, &mut count);
             let mut metrics = vec![DWRITE_HIT_TEST_METRICS::default(); count as usize];
-            if layout.HitTestTextRange(start, len, x0, y0, Some(&mut metrics), &mut count).is_ok() {
-                if let Some(brush) = p.brush(color_or("#660078D7", "")) {
-                    for m in &metrics {
-                        p.target.FillRectangle(&D2D_RECT_F { left: m.left, top: m.top, right: m.left + m.width, bottom: m.top + m.height }, &brush);
-                    }
+            if layout.HitTestTextRange(start, len, x0, y0, Some(&mut metrics), &mut count).is_ok()
+                && let Some(brush) = p.brush(color_or("#660078D7", ""))
+            {
+                for m in &metrics {
+                    p.target.FillRectangle(&D2D_RECT_F { left: m.left, top: m.top, right: m.left + m.width, bottom: m.top + m.height }, &brush);
                 }
             }
         }
@@ -1856,12 +1897,27 @@ pub(super) fn draw_slider(p: &mut Painter, rect: Rect, fraction: f32, hovered: b
     }
 }
 
+/// Keep the full dialog accessible on a small display. Reduce the viewport
+/// first and only scale the window when even its minimum layout cannot fit.
+fn dialog_size(work: RECT, dpi: f32, preferred: (f32, f32)) -> ((f32, f32), f32) {
+    let width = (work.right - work.left - 24).max(1) as f32 / dpi;
+    let height = (work.bottom - work.top - 24).max(1) as f32 / dpi;
+    let zoom = (width / 760.0).min(height / 560.0).min(1.0);
+    let size = (preferred.0.max(760.0).min(width / zoom), preferred.1.max(560.0).min(height / zoom));
+    (size, zoom)
+}
+
+fn keep_in_work_area(work: RECT, (x,y): (i32,i32), (w,h): (i32,i32)) -> (i32,i32) {
+    (x.clamp(work.left, (work.right - w).max(work.left)),
+     y.clamp(work.top, (work.bottom - h).max(work.top)))
+}
+
 /// (track top, track height, thumb top, thumb height) of the page scroll thumb.
 fn thumb_geometry(viewport: Rect, content_h: f32, scroll: f32) -> (f32, f32, f32, f32) {
     let track_top = viewport.y + 4.0;
     let track = (viewport.h - 8.0).max(1.0);
     let max_scroll = (content_h - viewport.h).max(1.0);
-    let thumb = (track * viewport.h / content_h.max(1.0)).clamp(28.0, track);
+    let thumb = (track * viewport.h / content_h.max(1.0)).clamp(28.0_f32.min(track), track);
     let thumb_y = track_top + (track - thumb) * (scroll / max_scroll).clamp(0.0, 1.0);
     (track_top, track, thumb_y, thumb)
 }
@@ -1910,6 +1966,7 @@ pub struct Look<'a> {
     pub key_hint: Option<&'a str>,
     pub balance_status: &'a str,
     pub codex_quota: &'a str,
+    pub codex_details: &'a str,
     pub antigravity_quota: &'a str,
     pub sample_kind: u8,
     pub sample_open: bool,
@@ -2046,6 +2103,7 @@ pub fn build_tree(env: &Env, look: &Look) -> (El, pages::Builder) {
         key_hint: look.key_hint,
         balance_status: look.balance_status,
         codex_quota: look.codex_quota,
+        codex_details: look.codex_details,
         antigravity_quota: look.antigravity_quota,
     };
     let sidebar = pages::sidebar(&ui, &mut builder, look.status, look.status_tip);
@@ -2159,6 +2217,7 @@ pub fn render_preview(gfx: &Gfx, catalog: &Catalog, scene: &str, path: &std::pat
         key_hint: None,
         balance_status: loc.get("dshBalanceNoKey"),
         antigravity_quota: if language == "en" { "5h 95% · 7d 99%" } else { "5h 95% · 周 99%" },
+        codex_details: "",
         codex_quota: if language == "en" { "5h 61% · 7d 78% · updated 00:57" } else { "5h 61% · 周 78% · 更新于 00:57" },
         sample_kind: if tab == 3 { 1 } else if tab == 4 { 2 } else { 0 },
         sample_open: (1..=4).contains(&tab),
@@ -2174,7 +2233,7 @@ pub fn render_preview(gfx: &Gfx, catalog: &Catalog, scene: &str, path: &std::pat
     };
     let page = layout_page(&mut root, &env, &mut scroll).unwrap_or_default();
     let texts: HashMap<TextKey, TextEdit> = builder.text_ids.keys().map(|k| (*k, new_edit(*k, &text_value(&doc, &loc, *k)))).collect();
-    let sample = look.sample_open.then(|| preview::Sample::build(gfx, catalog, &config::Settings::from(&doc), look.sample_kind, size.0 - 300.0, 0, time::now_ms()));
+    let sample = look.sample_open.then(|| preview::Sample::build(gfx, catalog, &config::Settings::from(&doc), &Default::default(), look.sample_kind, size.0 - 300.0, (0, time::now_ms())));
     let pc = PaintCtx {
         gfx,
         scale: 1.0,
@@ -2193,4 +2252,26 @@ pub fn render_preview(gfx: &Gfx, catalog: &Catalog, scene: &str, path: &std::pat
     };
     let custom = |p: &mut Painter, id: u32, rect: Rect| draw_custom(p, id, rect, &pc);
     super::preview::render_tree_png(gfx, &root, (size.0 as u32, size.1 as u32), &custom, path)
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    #[test]
+    fn dialogs_fit_high_dpi_and_recover_from_removed_displays() {
+        for (width, height, dpi) in [(1366,720,2.0), (1024,700,1.5), (1920,1040,1.0)] {
+            let work=RECT { left:-width, top:0, right:0, bottom:height };
+            let (size,zoom)=dialog_size(work,dpi,(960.0,760.0));
+            let w=(size.0*dpi*zoom).ceil() as i32;
+            let h=(size.1*dpi*zoom).ceil() as i32;
+            assert!(size.0 >= 759.99 && size.1 >= 559.99 && w <= width && h <= height);
+            let (x,y)=keep_in_work_area(work,(2000,1500),(w,h));
+            assert!(x>=work.left && x+w<=0 && y>=0 && y+h<=height);
+        }
+        for height in [1.0, 20.0, 400.0] {
+            let (_, track, _, thumb) = thumb_geometry(Rect { x:0.0,y:0.0,w:100.0,h:height },600.0,0.0);
+            assert!(thumb <= track);
+        }
+    }
 }

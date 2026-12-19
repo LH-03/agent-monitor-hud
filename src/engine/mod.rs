@@ -12,10 +12,14 @@ pub mod dsh_balance;
 pub mod jsonl;
 pub mod ledger;
 pub mod notices;
+pub mod quota;
 pub mod registry;
 pub mod speed;
 
-use crate::config::Settings;
+#[cfg(test)]
+mod scenarios;
+
+use crate::config::{Settings, Sources};
 use crate::format;
 use crate::model::Snapshot;
 use crate::paths::HudPaths;
@@ -99,6 +103,8 @@ pub struct Task {
     pub client: &'static str,
     pub provider: String,
     pub snapshot: Option<Snapshot>,
+    last_accounted: Option<(i64, Option<f64>)>,
+    assigned_at: i64,
     speed: speed::Tracker,
     pub stamp: FileStamp,
     pub last_usage_at: i64,
@@ -152,6 +158,8 @@ impl Task {
             client: "unknown",
             provider: String::new(),
             snapshot: None,
+            last_accounted: None,
+            assigned_at: MIN,
             speed: speed::Tracker::default(),
             stamp,
             last_usage_at: MIN,
@@ -190,6 +198,20 @@ impl Task {
         }
     }
 
+    fn enabled(&self, s: &Sources) -> bool {
+        match self.source {
+            Source::Dsh => s.dsh,
+            Source::Antigravity => s.antigravity,
+            Source::Codex if self.profile == codex::DEEPSEEK_PROFILE => s.deepseek_cli,
+            Source::Codex => match self.client {
+                "desktop" => s.desktop,
+                "vscode" => s.vscode,
+                "cli" => s.default_cli,
+                _ => s.desktop || s.vscode || s.default_cli,
+            },
+        }
+    }
+
     fn clear_pending(&mut self) {
         self.pending_turn.clear();
         self.pending_at = MIN;
@@ -218,6 +240,12 @@ impl Task {
         } else {
             format!("{}\u{1f}{}\u{1f}{}", self.profile, self.client, self.session_id)
         }
+    }
+
+    fn price(&self, snapshot: &mut Snapshot, book: &mut pricing::CostBook, catalog: &pricing::Catalog) {
+        let key = self.conversation_key();
+        book.adopt_key(&self.key, &key);
+        snapshot.cost_usd = book.observe(&key, snapshot, catalog);
     }
 
     fn activity_reference(&self) -> i64 {
@@ -291,14 +319,20 @@ pub struct View {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AccountView {
-    pub codex_five_hour_remaining: Option<f64>,
-    pub codex_weekly_remaining: Option<f64>,
-    pub codex_at: Option<i64>,
+    pub codex: Option<codex::Allowance>,
     pub antigravity: Option<antigravity_quota::Reading>,
     pub dsh_balance: Option<String>,
     pub dsh_at: Option<i64>,
     /// "unauthorized", "network" or "unexpected" after a failed balance read.
     pub dsh_failure: Option<&'static str>,
+}
+
+impl AccountView {
+    pub fn apply_to(&self, display: &mut Snapshot) {
+        self.codex.unwrap_or_default().apply(display);
+        display.dsh_balance.clone_from(&self.dsh_balance);
+        display.dsh_balance_at = self.dsh_at;
+    }
 }
 
 #[derive(Default)]
@@ -309,11 +343,11 @@ struct NumberPool {
 
 impl NumberPool {
     fn acquire(&mut self, now: i64) -> u32 {
-        if let Some(&(number, available)) = self.released.front() {
-            if available <= now {
-                self.released.pop_front();
-                return number;
-            }
+        if let Some(&(number, available)) = self.released.front()
+            && available <= now
+        {
+            self.released.pop_front();
+            return number;
         }
         self.next += 1;
         self.next
@@ -340,13 +374,16 @@ pub struct Engine {
     pub ledger: ledger::Ledger,
     tasks: HashMap<String, Task>,
     backlog: HashSet<String>,
+    // Internal workers and disabled clients can generate many file events.
+    // Cache only their file identity, without consuming a task number or slot.
+    ignored_rollouts: HashMap<String, FileStamp>,
+    resumed_at: HashMap<&'static str, i64>,
     pool: NumberPool,
     attention_seq: u32,
     notice_seq: u32,
     pub revision: u64,
     pub last_usage_at: i64,
     pub last_read_error_at: i64,
-    pub hold_terminal_exits: bool,
     pub paused: bool,
     pub initial_scan_complete: bool,
     pub pricing: pricing::Catalog,
@@ -396,13 +433,14 @@ impl Engine {
             titles,
             tasks: HashMap::new(),
             backlog: HashSet::new(),
+            ignored_rollouts: HashMap::new(),
+            resumed_at: HashMap::new(),
             pool: NumberPool::default(),
             attention_seq: 0,
             notice_seq: 0,
             revision: 1,
             last_usage_at: MIN,
             last_read_error_at: MIN,
-            hold_terminal_exits: false,
             paused: false,
             initial_scan_complete: false,
             pricing,
@@ -422,6 +460,7 @@ impl Engine {
                 roots.push((parent.to_path_buf(), false));
             }
         }
+        roots.push((self.dsh_root.join("storages"), false));
         roots.push((dsh::sessions_dir(&self.dsh_root), false));
         roots
     }
@@ -431,6 +470,28 @@ impl Engine {
             || settings.context_thresholds != self.settings.context_thresholds;
         if settings.pricing_path != self.settings.pricing_path {
             self.pricing = pricing::Catalog::load(&settings.pricing_path, &self.paths.home);
+        }
+        if settings.sources != self.settings.sources {
+            self.ignored_rollouts.clear();
+            let now = time::now_ms();
+            let old = &self.settings.sources;
+            let new = &settings.sources;
+            for (client, was, enabled) in [
+                ("desktop", old.desktop, new.desktop), ("vscode", old.vscode, new.vscode),
+                ("cli", old.default_cli, new.default_cli), ("deepseek-cli", old.deepseek_cli, new.deepseek_cli),
+                ("dsh-desktop", old.dsh, new.dsh), ("antigravity-desktop", old.antigravity, new.antigravity),
+            ] {
+                if !was && enabled { self.resumed_at.insert(client, now); }
+            }
+            let disabled: Vec<_> = self.tasks.values().filter(|t| !t.enabled(&settings.sources))
+                .map(|t| t.key.clone()).collect();
+            for key in disabled { self.remove_task(&key, now); }
+            if !settings.sources.antigravity { self.antigravity_quota = None; }
+            if !settings.sources.deepseek_account() {
+                self.dsh_balance = None;
+                self.dsh_balance_failure = None;
+            }
+            if !settings.sources.codex_account() { self.official_allowance = None; }
         }
         self.settings = settings;
         for task in self.tasks.values_mut() {
@@ -455,20 +516,7 @@ impl Engine {
         if id == codex::DEEPSEEK_PROFILE { s.deepseek_cli } else { s.desktop || s.vscode || s.default_cli }
     }
 
-    fn source_enabled(&self, task: &Task) -> bool {
-        let s = &self.settings.sources;
-        match task.source {
-            Source::Dsh => s.dsh,
-            Source::Antigravity => s.antigravity,
-            Source::Codex if task.profile == codex::DEEPSEEK_PROFILE => s.deepseek_cli,
-            Source::Codex => match task.client {
-                "desktop" => s.desktop,
-                "vscode" => s.vscode,
-                "cli" => s.default_cli,
-                _ => s.desktop || s.vscode || s.default_cli,
-            },
-        }
-    }
+
 
     // ---------------------------------------------------------------- discovery
 
@@ -477,7 +525,8 @@ impl Engine {
     /// and periodically.
     pub fn full_scan(&mut self, now: i64) -> bool {
         self.last_full_scan = now;
-        let mut changed = self.refresh_titles();
+        let mut changed = self.prune(now);
+        changed |= self.refresh_titles();
         let cutoff = now - self.active_window_ms().max(RUNTIME_FRESH_MS);
         let mut candidates: Vec<(PathBuf, FileStamp, Source, &'static str)> = Vec::new();
         for profile in self.profiles.clone() {
@@ -489,23 +538,27 @@ impl Engine {
             for path in files {
                 // Directory metadata can lag for files held open by the writer;
                 // the record stamp is authoritative.
-                if let Some(stamp) = fsx::stamp(&path) {
-                    if stamp.write_ms >= cutoff {
-                        candidates.push((path, stamp, Source::Codex, profile.id));
-                    }
+                if let Some(stamp) = fsx::stamp(&path)
+                    && stamp.write_ms >= cutoff
+                {
+                    candidates.push((path, stamp, Source::Codex, profile.id));
                 }
             }
         }
         if self.settings.sources.dsh {
-            self.dsh_archived = dsh::archived(&self.dsh_root);
+            changed |= self.refresh_dsh_archives(now);
             for (path, stamp) in dsh::list(&self.dsh_root, cutoff) {
                 candidates.push((path, stamp, Source::Dsh, "dsh"));
             }
         }
-        candidates.sort_by(|a, b| b.1.write_ms.cmp(&a.1.write_ms));
-        candidates.truncate(MAX_TASKS);
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.1.write_ms));
+        let mut admitted = 0;
         for (path, stamp, source, profile) in candidates {
-            changed |= self.ensure_task(&path, stamp, source, profile, now);
+            if self.ensure_task(&path, stamp, source, profile, now) {
+                changed = true;
+                admitted += 1;
+                if admitted == MAX_TASKS { break; }
+            }
         }
         changed |= self.query_activity(now);
         changed |= self.prune(now);
@@ -610,14 +663,16 @@ impl Engine {
     }
 
     fn account_view(&self, now: i64) -> AccountView {
-        let (codex_five, codex_week, codex_at) = codex_allowance(self.tasks.values(), self.official_allowance.as_ref());
+        let codex = if self.settings.sources.codex_account() {
+            codex_allowance(self.tasks.values(), self.official_allowance.as_ref()).and_then(|q| q.live(now))
+        } else { None };
+        let balance = self.dsh_balance.as_ref().filter(|(_, at)|
+            self.settings.sources.deepseek_account() && (-5_000..180_000).contains(&now.saturating_sub(*at)));
         AccountView {
-            codex_five_hour_remaining: codex_five,
-            codex_weekly_remaining: codex_week,
-            codex_at,
-            antigravity: self.antigravity_quota.filter(|q| self.settings.sources.antigravity && now - q.at < 180_000),
-            dsh_balance: self.dsh_balance.as_ref().map(|(b, _)| dsh_balance::format(b)),
-            dsh_at: self.dsh_balance.as_ref().map(|(_, at)| *at),
+            codex,
+            antigravity: self.antigravity_quota.filter(|_| self.settings.sources.antigravity).and_then(|q| q.live(now)),
+            dsh_balance: balance.map(|(b, _)| dsh_balance::format(b)),
+            dsh_at: balance.map(|(_, at)| *at),
             dsh_failure: self.dsh_balance_failure.as_ref().map(|f| match f {
                 dsh_balance::Failure::Unauthorized => "unauthorized",
                 dsh_balance::Failure::Network => "network",
@@ -627,7 +682,7 @@ impl Engine {
     }
 
     pub fn activity_query_due(&self, now: i64) -> bool {
-        let live = self.tasks.values().any(|t| !t.internal && t.source != Source::Dsh && self.source_enabled(t)
+        let live = self.tasks.values().any(|t| !t.internal && t.source != Source::Dsh && t.enabled(&self.settings.sources)
             && (t.turn_open || t.has_live_workers(now) || now - t.activity_reference() <= RUNTIME_FRESH_MS));
         now - self.last_activity_query >= if live { 2000 } else { 5000 }
     }
@@ -639,10 +694,11 @@ impl Engine {
     fn refresh_titles(&mut self) -> bool {
         let mut refreshed = Vec::new();
         for profile in &self.profiles {
-            if let Some(index) = self.titles.get_mut(profile.id) {
-                if index.refresh(&profile.index_path) {
-                    refreshed.push(profile.id);
-                }
+            if !self.profile_enabled(profile.id) { continue; }
+            if let Some(index) = self.titles.get_mut(profile.id)
+                && index.refresh(&profile.index_path)
+            {
+                refreshed.push(profile.id);
             }
         }
         for task in self.tasks.values_mut() {
@@ -654,7 +710,7 @@ impl Engine {
     }
 
     pub fn title_backlog(&self) -> bool {
-        self.titles.values().any(|t| t.has_backlog())
+        self.titles.iter().any(|(id, t)| self.profile_enabled(id) && t.has_backlog())
     }
 
     /// Classifies a changed path from the watcher and polls or adopts it.
@@ -679,6 +735,10 @@ impl Engine {
                 }
                 continue;
             }
+            if path == &self.dsh_root.join("storages/workspace.json") {
+                if self.settings.sources.dsh { changed |= self.refresh_dsh_archives(now); }
+                continue;
+            }
             if self.tasks.contains_key(&key) {
                 changed |= self.poll_task(&key, now, PER_TASK_BUDGET);
                 continue;
@@ -688,10 +748,10 @@ impl Engine {
                 continue;
             }
             if dsh::is_projection(&self.dsh_root, path) {
-                if self.settings.sources.dsh {
-                    if let Some(stamp) = fsx::stamp(path) {
-                        changed |= self.ensure_task(path, stamp, Source::Dsh, "dsh", now);
-                    }
+                if self.settings.sources.dsh
+                    && let Some(stamp) = fsx::stamp(path)
+                {
+                    changed |= self.ensure_task(path, stamp, Source::Dsh, "dsh", now);
                 }
                 continue;
             }
@@ -702,12 +762,12 @@ impl Engine {
             let profile = self
                 .profiles
                 .iter()
-                .find(|p| key.starts_with(&path_key(&p.sessions_root)))
+                .find(|p| path.starts_with(&p.sessions_root))
                 .map(|p| p.id);
-            if let Some(profile) = profile {
-                if self.profile_enabled(profile) {
-                    changed |= self.ensure_task(path, stamp, Source::Codex, profile, now);
-                }
+            if let Some(profile) = profile
+                && self.profile_enabled(profile)
+            {
+                changed |= self.ensure_task(path, stamp, Source::Codex, profile, now);
             }
         }
         if titles {
@@ -724,11 +784,17 @@ impl Engine {
         if self.tasks.contains_key(&key) {
             return false;
         }
-        if self.tasks.len() >= MAX_TASKS * 2 {
+        if source == Source::Codex && self.ignored_rollouts.get(&key)
+            .is_some_and(|old| old.create_ms == stamp.create_ms && old.size <= stamp.size) {
             return false;
         }
-        let number = self.pool.acquire(now);
-        let mut task = Task::new(key.clone(), path.to_path_buf(), source, profile, number, stamp);
+        let evict = if self.tasks.len() >= MAX_TASKS * 2 {
+            let victim = self.tasks.values()
+                .filter(|t| !t.has_live_workers(now) && (t.internal || t.exit_completed || t.dismissed || !t.identity_found))
+                .min_by_key(|t| t.discovery_reference());
+            Some(match victim { Some(t) => t.key.clone(), None => return false })
+        } else { None };
+        let mut task = Task::new(key.clone(), path.to_path_buf(), source, profile, 0, stamp);
         match source {
             Source::Codex => self.init_codex(&mut task, now),
             Source::Dsh => self.init_dsh(&mut task, now),
@@ -739,7 +805,29 @@ impl Engine {
                 task.antigravity = Some(Box::default());
             }
         }
+        if task.internal || !task.enabled(&self.settings.sources) {
+            self.ignore_rollout(&task);
+            return false;
+        }
+        if let Some(victim) = evict { self.remove_task(&victim, now); }
+        task.number = self.pool.acquire(now);
+        task.assigned_at = now;
         self.tasks.insert(key, task);
+        true
+    }
+
+    fn ignore_rollout(&mut self, task: &Task) {
+        self.backlog.remove(&task.key);
+        if task.source == Source::Codex && self.ignored_rollouts.len() < 2048 {
+            self.ignored_rollouts.insert(task.key.clone(), task.stamp);
+        }
+    }
+
+    fn remove_task(&mut self, key: &str, now: i64) -> bool {
+        self.backlog.remove(key);
+        let Some(task) = self.tasks.remove(key) else { return false };
+        self.pool.release(task.number, self.settings.number_cooldown_seconds, now);
+        self.revision += 1;
         true
     }
 
@@ -764,10 +852,7 @@ impl Engine {
             profile.as_ref().map(|p| p.default_provider.to_string()).unwrap_or_default()
         } else { identity.provider.clone() };
         task.title = self.titles.get(task.profile).map(|t| t.title(&task.session_id)).unwrap_or_default();
-        if task.internal {
-            task.reader = jsonl::IncrementalReader::at(task.stamp.size);
-            return;
-        }
+        if task.internal || !task.enabled(&self.settings.sources) { return; }
         match codex::hydrate(&task.path, now) {
             Ok(h) => {
                 task.reader = jsonl::IncrementalReader::at(h.length);
@@ -786,7 +871,7 @@ impl Engine {
                     snapshot.model = task.model.clone();
                     snapshot.workspace = task.workspace.clone();
                     task.allowance.apply(&mut snapshot);
-                    snapshot.cost_usd = self.costs.observe(&task.key, &snapshot, &self.pricing);
+                    task.price(&mut snapshot, &mut self.costs, &self.pricing);
                     task.last_usage_at = snapshot.timestamp;
                     task.snapshot = Some(snapshot);
                     task.observed_activity = true;
@@ -802,80 +887,75 @@ impl Engine {
                 }
             }
             Err(_) => {
-                task.reader = jsonl::IncrementalReader::at(task.stamp.size);
+                // A transient sharing violation must not skip the entire file.
+                task.reader.reset();
                 task.last_read_error_at = if task.read_blocked { MIN } else { now };
             }
         }
     }
 
+    fn refresh_dsh_archives(&mut self, now: i64) -> bool {
+        let Some(next) = dsh::archived(&self.dsh_root) else { return false };
+        if next == self.dsh_archived { return false; }
+        let remove: Vec<_> = self.tasks.values()
+            .filter(|t| t.source == Source::Dsh && dsh_is_archived(&next, &t.session_id))
+            .map(|t| t.key.clone()).collect();
+        for key in remove { self.remove_task(&key, now); }
+        let restored = self.dsh_archived.difference(&next).next().is_some();
+        self.dsh_archived = next;
+        if restored {
+            for (path, stamp) in dsh::list(&self.dsh_root, now - self.active_window_ms()) {
+                self.ensure_task(&path, stamp, Source::Dsh, "dsh", now);
+            }
+        }
+        true
+    }
+
     fn init_dsh(&mut self, task: &mut Task, now: i64) {
         task.client = "dsh-desktop";
         task.provider = "deepseek".into();
-        let Some(projection) = dsh::read(&task.path) else {
-            // Unreadable or not a session record yet: stay hidden until a checkpoint parses.
-            return;
-        };
-        apply_dsh_identity(task, &projection, &self.dsh_archived);
-        task.speed.dsh(&projection, task.stamp.write_ms);
-        task.speed.refresh(now);
-        let at = if projection.last_message_at > 0 { projection.last_message_at } else { task.stamp.write_ms };
-        if let Some(mut snapshot) = projection.snapshot(at) {
-            snapshot.cost_usd = self.costs.observe(&task.key, &snapshot, &self.pricing);
-            task.snapshot = Some(snapshot);
-            task.last_usage_at = at;
-            task.observed_activity = true;
+        task.session_id = task.path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        task.internal = dsh_is_archived(&self.dsh_archived, &task.session_id);
+        if task.internal { return; }
+        if let Some(projection) = dsh::read(&task.path) {
+            hydrate_dsh(task, projection, &self.settings, &self.pricing, &mut self.costs, now);
         }
-        task.last_activity_at = task.last_activity_at.max(at);
-        if projection.turn_open {
-            task.turn_open = true;
-            if projection.waiting {
-                task.waiting_since = at;
-            }
-        } else if projection.last_turn > 0 {
-            // History tells where the conversation stands; no reminders for the past.
-            task.terminal = "completed";
-            task.terminal_at = at;
-            if at + (self.settings.terminal_hold_seconds * 1000.0) as i64 <= now {
-                task.exit_started = true;
-                task.exit_completed = true;
-            }
-        }
-        task.dsh = Some(Box::new(projection));
     }
 
     /// Re-reads a DeepSeek Harness checkpoint and turns its differences into
     /// lifecycle events (turn start/end, waiting on a question, new usage).
     fn poll_dsh(&mut self, key: &str, now: i64) -> bool {
-        let settings = self.settings.clone();
+        self.backlog.remove(key);
         let Some(task) = self.tasks.get_mut(key) else { return false };
-        let Some(stamp) = fsx::stamp(&task.path) else { return false };
+        let Some(stamp) = fsx::stamp(&task.path) else {
+            return matches!(task.path.try_exists(), Ok(false)) && self.remove_task(key, now);
+        };
         if stamp.write_ms <= task.stamp.write_ms && stamp.size == task.stamp.size && task.dsh.is_some() {
             return false;
         }
-        self.backlog.remove(key);
+        let settings = &self.settings;
         // A checkpoint being rewritten may not parse yet; retry on the next change.
         let Some(next) = dsh::read(&task.path) else { return false };
         task.stamp = stamp;
         task.last_activity_at = task.last_activity_at.max(stamp.write_ms.min(now));
         let Some(previous) = task.dsh.take() else {
-            apply_dsh_identity(task, &next, &self.dsh_archived);
-            task.dsh = Some(Box::new(next));
+            hydrate_dsh(task, next, settings, &self.pricing, &mut self.costs, now);
             self.revision += 1;
             return true;
         };
-        apply_dsh_identity(task, &next, &self.dsh_archived);
+        apply_dsh_identity(task, &next);
         task.speed.dsh(&next, stamp.write_ms);
         task.speed.refresh(now);
-        if next.totals != previous.totals || next.last != previous.last || task.snapshot.is_none() {
-            if let Some(mut snapshot) = next.snapshot(if next.last_message_at > 0 { next.last_message_at } else { stamp.write_ms }) {
-                snapshot.cost_usd = self.costs.observe(&task.key, &snapshot, &self.pricing);
-                task.snapshot = Some(snapshot);
-                task.last_usage_at = now;
-                task.last_read_error_at = MIN;
-                task.observed_activity = true;
-                self.last_usage_at = now;
-                update_context_alert(task, now, &settings, &mut self.attention_seq);
-            }
+        if (next.totals != previous.totals || next.last != previous.last || task.snapshot.is_none())
+            && let Some(mut snapshot) = next.snapshot(if next.last_message_at > 0 { next.last_message_at } else { stamp.write_ms })
+        {
+            task.price(&mut snapshot, &mut self.costs, &self.pricing);
+            task.snapshot = Some(snapshot);
+            task.last_usage_at = now;
+            task.last_read_error_at = MIN;
+            task.observed_activity = true;
+            self.last_usage_at = now;
+            update_context_alert(task, now, settings, &mut self.attention_seq);
         }
         let new_turn = next.last_turn > previous.last_turn;
         if next.turn_open && (!previous.turn_open || new_turn) {
@@ -887,11 +967,11 @@ impl Engine {
                 turn_started(task, now);
             }
             task.waiting_since = MIN;
-            begin_completion(task, String::new(), now, now, &settings, &mut self.attention_seq);
+            begin_completion(task, String::new(), now, now, settings, &mut self.attention_seq);
         }
         if next.waiting && !previous.waiting && next.turn_open {
             task.waiting_since = now;
-            set_attention(task, "waiting", now, &settings, &mut self.attention_seq);
+            set_attention(task, "waiting", now, settings, &mut self.attention_seq);
         } else if !next.waiting && previous.waiting {
             task.waiting_since = MIN;
         }
@@ -911,12 +991,11 @@ impl Engine {
         let worker_activity = antigravity::worker_activity(&summaries, now - DELEGATED_FRESH_MS);
         let mut candidates: HashMap<_, _> = antigravity::sessions(&root, cutoff).into_iter().collect();
         for (id, summary) in &summaries {
-            if summary.parent.is_empty() && (summary.at >= cutoff || worker_activity.contains_key(id)) {
-                if let Some(path) = antigravity::session_path(&root, id) {
-                    if let Some(stamp) = fsx::stamp(&path) {
-                        candidates.entry(path).or_insert(stamp);
-                    }
-                }
+            if summary.parent.is_empty() && (summary.at >= cutoff || worker_activity.contains_key(id))
+                && let Some(path) = antigravity::session_path(&root, id)
+                && let Some(stamp) = fsx::stamp(&path)
+            {
+                candidates.entry(path).or_insert(stamp);
             }
         }
         for task in self.tasks.values().filter(|t| t.source == Source::Antigravity && t.turn_open) {
@@ -994,11 +1073,11 @@ impl Engine {
             let snapshot = agy.snapshot();
             let usage_changed = task.snapshot != snapshot;
             if usage_changed {
-                if let Some(s) = &snapshot {
-                    if task.last_usage_at != s.timestamp {
-                        self.last_usage_at = self.last_usage_at.max(s.timestamp);
-                        task.last_usage_at = s.timestamp;
-                    }
+                if let Some(s) = &snapshot
+                    && task.last_usage_at != s.timestamp
+                {
+                    self.last_usage_at = self.last_usage_at.max(s.timestamp);
+                    task.last_usage_at = s.timestamp;
                 }
                 task.snapshot = snapshot;
                 if !initial {
@@ -1075,21 +1154,25 @@ impl Engine {
         if self.tasks.get(key).is_some_and(|t| t.source == Source::Dsh) {
             return self.poll_dsh(key, now);
         }
+        self.backlog.remove(key);
         let Some(task) = self.tasks.get_mut(key) else { return false };
-        if task.internal {
-            self.backlog.remove(key);
-            return false;
-        }
+        task.reader.last_read_bytes = 0;
+        if task.internal { return false; }
         let Some(stamp) = fsx::stamp(&task.path) else {
             if matches!(task.path.try_exists(), Ok(false)) {
-                let removed = self.tasks.remove(key).unwrap();
-                self.pool.release(removed.number, self.settings.number_cooldown_seconds, now);
-                self.backlog.remove(key);
-                self.revision += 1;
-                return true;
+                return self.remove_task(key, now);
             }
             return false;
         };
+        if stamp.create_ms != task.stamp.create_ms || stamp.size < task.reader.offset {
+            // A replaced file can carry a different ID, provider and turn state.
+            let path = task.path.clone();
+            let profile = task.profile;
+            self.remove_task(key, now);
+            self.ignored_rollouts.remove(key);
+            self.ensure_task(&path, stamp, Source::Codex, profile, now);
+            return true;
+        }
         if stamp.size == task.reader.offset && stamp.write_ms <= task.stamp.write_ms && !task.reader.has_unread {
             return false;
         }
@@ -1146,10 +1229,14 @@ impl Engine {
                             }
                             task.title = self.titles.get(task.profile).map(|t| t.title(&task.session_id)).unwrap_or_default();
                             changed = true;
-                            if task.internal {
-                                break;
+                            if task.internal || !task.enabled(&settings.sources) {
+                                let excluded = self.tasks.remove(key).unwrap();
+                                self.pool.release(excluded.number, self.settings.number_cooldown_seconds, now);
+                                self.ignore_rollout(&excluded);
+                                return true;
                             }
                         }
+                        continue;
                     }
                     if let Some(event) = speed::codex_event(line) { task.speed.observe(event); }
                     if let Some(record) = codex::parse_record(line, now) {
@@ -1181,20 +1268,19 @@ impl Engine {
     pub fn advance(&mut self, now: i64) -> bool {
         let mut changed = false;
         let settings = self.settings.clone();
-        let paused = self.paused;
-        let hold = self.hold_terminal_exits;
+        self.ledger.roll_day(now);
         let keys: Vec<String> = self.tasks.keys().cloned().collect();
         for key in keys {
             let task = self.tasks.get_mut(&key).unwrap();
-            if let Some(notice) = &task.notice {
-                if notice.until <= now {
-                    task.notice = None;
-                    if task.attention_reason == "agent" {
-                        task.attention_reason = "";
-                        task.attention_until = MIN;
-                    }
-                    changed = true;
+            if let Some(notice) = &task.notice
+                && notice.until <= now
+            {
+                task.notice = None;
+                if task.attention_reason == "agent" {
+                    task.attention_reason = "";
+                    task.attention_until = MIN;
                 }
+                changed = true;
             }
             if task.context_alert_until != MIN && task.context_alert_until <= now {
                 task.context_alert_until = MIN;
@@ -1225,16 +1311,18 @@ impl Engine {
             }
             task.speed.refresh(now);
             task.last_rendered_status = next;
-            changed |= update_exit(task, now, &settings, hold);
-        }
-        let _ = paused;
-        for task in self.tasks.values() {
-            if task.internal {
-                continue;
+            changed |= update_exit(task, now, &settings);
+            if task.internal || !task.identity_found || !task.enabled(&settings.sources) { continue; }
+            let Some(snapshot) = &task.snapshot else { continue };
+            let counters = (snapshot.task_total, snapshot.cost_usd);
+            if task.last_accounted == Some(counters) { continue; }
+            let client = if task.profile == codex::DEEPSEEK_PROFILE { "deepseek-cli" } else { task.client };
+            if task.last_accounted.is_none() && self.resumed_at.get(client).is_some_and(|t| snapshot.timestamp <= *t) {
+                self.ledger.resume(task.conversation_key(), counters.0, counters.1);
+            } else {
+                self.ledger.observe(&task.conversation_key(), counters.0, counters.1, task.started_at, snapshot.timestamp, now);
             }
-            if let Some(snapshot) = &task.snapshot {
-                self.ledger.observe(&task.conversation_key(), snapshot.task_total, snapshot.cost_usd, task.started_at, now);
-            }
+            task.last_accounted = Some(counters);
         }
         changed |= self.prune(now);
         if changed {
@@ -1247,33 +1335,32 @@ impl Engine {
     /// active window, releasing their numbers into the cooldown queue.
     fn prune(&mut self, now: i64) -> bool {
         let window = self.active_window_ms();
-        let cooldown = self.settings.number_cooldown_seconds;
+        self.ignored_rollouts.retain(|_, stamp| now - stamp.write_ms <= window.max(RUNTIME_FRESH_MS));
         let settings = self.settings.clone();
         let stale: Vec<String> = self
             .tasks
             .values()
             .filter(|t| {
                 let idle_for = now - t.discovery_reference();
-                let visible = is_visible(t, now, &settings, self.source_enabled(t));
-                !visible && !t.has_live_workers(now) && idle_for > window && !(t.turn_open && idle_for < OPEN_TURN_RETENTION_MS)
+                let visible = is_visible(t, now, &settings, t.enabled(&self.settings.sources));
+                let retained = visible || t.has_live_workers(now) || idle_for <= window
+                    || (t.turn_open && idle_for < OPEN_TURN_RETENTION_MS);
+                !retained
             })
             .map(|t| t.key.clone())
             .collect();
         for key in &stale {
-            if let Some(task) = self.tasks.remove(key) {
-                self.pool.release(task.number, cooldown, now);
-            }
-            self.backlog.remove(key);
+            self.remove_task(key, now);
         }
         !stale.is_empty()
     }
 
     pub fn dismiss(&mut self, key: &str) {
-        if let Some(task) = self.tasks.get_mut(key) {
-            if !task.dismissed {
-                task.dismissed = true;
-                self.revision += 1;
-            }
+        if let Some(task) = self.tasks.get_mut(key)
+            && !task.dismissed
+        {
+            task.dismissed = true;
+            self.revision += 1;
         }
     }
 
@@ -1281,23 +1368,14 @@ impl Engine {
 
     /// Routes an agent notice to a visible task (explicit number, else the most
     /// recently active task of the same agent family, else the most recent).
-    pub fn accept_notice(&mut self, number: Option<u32>, agent: Source, text: String, recipe: Option<Recipe>, now: i64) -> Option<u32> {
+    pub fn accept_notice(&mut self, number: Option<u32>, agent: Source, created: i64, text: String, recipe: Option<Recipe>, now: i64) -> Option<u32> {
         let duration = self.settings.notices.duration_seconds.clamp(4, 60) * 1000;
-        let visible: Vec<String> = self.visible_keys(now);
-        let target = match number.filter(|n| *n > 0) {
-            Some(n) => visible.iter().find(|k| self.tasks[*k].number == n).cloned(),
-            None => {
-                let family = |t: &Task| t.source == agent;
-                let pick = |filter: &dyn Fn(&Task) -> bool| {
-                    visible
-                        .iter()
-                        .filter(|k| filter(&self.tasks[*k]))
-                        .max_by_key(|k| (self.tasks[*k].last_usage_at, self.tasks[*k].stamp.write_ms))
-                        .cloned()
-                };
-                pick(&|t| family(t)).or_else(|| pick(&|_| true))
-            }
-        }?;
+        let mut matches = self.visible_keys(now).into_iter().filter(|key| {
+            let task = &self.tasks[key];
+            task.source == agent && task.assigned_at <= created && number.is_none_or(|n| task.number == n)
+        });
+        let target = matches.next()?;
+        if matches.next().is_some() { return None; }
         self.notice_seq += 1;
         self.attention_seq += 1;
         let task = self.tasks.get_mut(&target)?;
@@ -1313,14 +1391,14 @@ impl Engine {
     }
 
     pub fn dismiss_notice(&mut self, key: &str) {
-        if let Some(task) = self.tasks.get_mut(key) {
-            if task.notice.take().is_some() {
-                if task.attention_reason == "agent" {
-                    task.attention_reason = "";
-                    task.attention_until = MIN;
-                }
-                self.revision += 1;
+        if let Some(task) = self.tasks.get_mut(key)
+            && task.notice.take().is_some()
+        {
+            if task.attention_reason == "agent" {
+                task.attention_reason = "";
+                task.attention_until = MIN;
             }
+            self.revision += 1;
         }
     }
 
@@ -1329,7 +1407,7 @@ impl Engine {
     fn visible_keys(&self, now: i64) -> Vec<String> {
         let mut best: HashMap<String, &Task> = HashMap::new();
         for task in self.tasks.values() {
-            if !is_visible(task, now, &self.settings, self.source_enabled(task)) {
+            if !is_visible(task, now, &self.settings, task.enabled(&self.settings.sources)) {
                 continue;
             }
             // A resend can create another rollout for the same conversation:
@@ -1397,7 +1475,8 @@ impl Engine {
                 }
             })
             .collect();
-        let display = self.display_snapshot(&keys);
+        let account = self.account_view(now);
+        let display = self.display_snapshot(&keys, &account);
         let overall_status = self.overall_status(&keys, display.as_ref(), now);
         View {
             revision: self.revision,
@@ -1407,11 +1486,11 @@ impl Engine {
             initial_scan_complete: self.initial_scan_complete,
             paused: self.paused,
             ledger: self.ledger.view(now),
-            account: self.account_view(now),
+            account,
         }
     }
 
-    fn display_snapshot(&self, keys: &[String]) -> Option<Snapshot> {
+    fn display_snapshot(&self, keys: &[String], account: &AccountView) -> Option<Snapshot> {
         let snapshots: Vec<&Snapshot> = keys.iter().filter_map(|k| self.tasks[k].snapshot.as_ref()).collect();
         if snapshots.is_empty() {
             return None;
@@ -1423,16 +1502,8 @@ impl Engine {
             latest.active_tasks = snapshots.len();
             latest
         };
-        // Account readings are shared with settings, independent of task visibility.
-        let (five, weekly, at) = codex_allowance(self.tasks.values(), self.official_allowance.as_ref());
-        display.weekly_remaining = weekly;
-        display.five_hour_remaining = five;
-        display.allowance_at = at;
-        if let Some((balance, at)) = &self.dsh_balance {
-            display.dsh_balance = Some(dsh_balance::format(balance));
-            display.dsh_balance_value = Some(balance.total);
-            display.dsh_balance_at = Some(*at);
-        }
+        display.active_tasks = keys.len();
+        account.apply_to(&mut display);
         Some(display)
     }
 
@@ -1518,179 +1589,13 @@ fn resolve_client(value: &str, profile: Option<&codex::Profile>) -> &'static str
 
 /// The windows belong to a single account observation. A new weekly-only
 /// reading retires the five-hour window from an earlier plan, and vice versa.
-fn codex_allowance<'a>(tasks: impl Iterator<Item = &'a Task>, official: Option<&'a allowance::Official>) -> (Option<f64>, Option<f64>, Option<i64>) {
-    let newest = tasks
+fn codex_allowance<'a>(tasks: impl Iterator<Item = &'a Task>, official: Option<&'a allowance::Official>) -> Option<codex::Allowance> {
+    tasks
         .filter(|t| !t.internal && t.source.quota_source(&t.provider, t.profile) == Some(Source::Codex))
         .map(|t| &t.allowance)
         .chain(official)
         .filter(|a| a.available())
-        .max_by_key(|a| a.at);
-    newest.map_or((None, None, None), |a| (a.five_hour, a.weekly, Some(a.at)))
-}
-
-#[cfg(test)]
-mod account_tests {
-    use super::*;
-
-    #[test]
-    fn live_worker_keeps_the_root_active_until_it_finishes() {
-        let mut settings = Settings::from(&crate::config::defaults());
-        settings.attention.completion_grace_seconds = 0;
-        let now = 10_000_000;
-        let mut task = Task::new("root".into(), PathBuf::new(), Source::Codex, codex::DEFAULT_PROFILE, 1, FileStamp::default());
-        task.identity_found = true;
-        task.worker_activity_at = now;
-        assert!(is_visible(&task, now, &settings, true));
-        assert_eq!(status_of(&task, false, now, &settings), "active");
-        assert_eq!(status_of(&task, true, now, &settings), "paused");
-        assert!(!is_visible(&task, now + DELEGATED_FRESH_MS + 1, &settings, true));
-
-        let mut seq = 0;
-        begin_completion(&mut task, String::new(), now, now, &settings, &mut seq);
-        assert_eq!(status_of(&task, false, now, &settings), "active");
-        task.worker_activity_at = MIN;
-        assert!(confirm_completion(&mut task, now + 1000, &settings, &mut seq));
-        assert_eq!(status_of(&task, false, now + 1000, &settings), "completed");
-    }
-
-    #[test]
-    fn settings_writes_do_not_revive_old_turns_and_new_work_resumes() {
-        use std::io::Write;
-        let root = std::env::temp_dir().join(format!("hud-resume-{}", std::process::id()));
-        let paths = HudPaths {
-            plugin_root: root.clone(), state_root: root.join("state"), config_path: root.join("settings.json"),
-            home: root.clone(), codex_home: root.join("codex"), deepseek_home: root.join("deepseek"),
-            dsh_root: root.join("dsh"),
-        };
-        let day = paths.codex_home.join("sessions/2026/12/12");
-        std::fs::create_dir_all(&day).unwrap();
-        let path = day.join("rollout-2026-12-12T12-00-00-00000000-0000-0000-0000-000000000012.jsonl");
-        let mut writer = std::fs::File::create(&path).unwrap();
-        let now = time::now_ms();
-        let old = time::utc_iso(now - 7 * 86_400_000);
-        let current = time::utc_iso(now);
-        let mut append = |event: serde_json::Value| writeln!(writer, "{event}").unwrap();
-        append(serde_json::json!({"type":"session_meta","payload":{"id":"00000000-0000-0000-0000-000000000012","source":"vscode"}}));
-        append(serde_json::json!({"type":"event_msg","timestamp":old,"payload":{"type":"task_started","turn_id":"old"}}));
-        append(serde_json::json!({"type":"event_msg","timestamp":old,"payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"used_percent":90}}}}));
-        append(serde_json::json!({"type":"event_msg","timestamp":old,"payload":{"type":"task_complete","turn_id":"old","last_agent_message":null}}));
-        let settings_event = serde_json::json!({"type":"event_msg","timestamp":current,"payload":{"type":"thread_settings_applied"}});
-        append(settings_event.clone());
-        let mut engine = Engine::new(paths.clone(), Settings::from(&crate::config::defaults()));
-        engine.full_scan(now);
-        engine.tasks.get_mut(&path_key(&path)).unwrap().runtime_activity_at = now;
-        assert!(engine.view(now).tasks.is_empty());
-        append(settings_event);
-        engine.poll_hot(now + 1);
-        assert!(engine.view(now + 1).tasks.is_empty());
-
-        append(serde_json::json!({"type":"event_msg","timestamp":current,"payload":{"type":"task_started","turn_id":"new"}}));
-        append(serde_json::json!({"type":"event_msg","timestamp":current,"payload":{"type":"token_count","rate_limits":{
-            "limit_id":"codex","primary":{"window_minutes":10080,"used_percent":5},"secondary":null
-        }}}));
-        engine.poll_hot(now + 2);
-        let view = engine.view(now + 2);
-        assert_eq!(view.tasks.len(), 1);
-        assert_eq!(view.tasks[0].status, "active");
-        assert_eq!(view.account.codex_weekly_remaining, Some(95.0));
-        assert_eq!(view.account.codex_five_hour_remaining, None);
-        let restored = codex::hydrate(&path, now + 2).unwrap();
-        assert_eq!(restored.allowance.weekly, Some(95.0));
-        assert_eq!(restored.allowance.five_hour, None);
-        drop(writer);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn discovery_retries_a_partially_written_session_header() {
-        use std::io::Write;
-        let root = std::env::temp_dir().join(format!("hud-discovery-{}", std::process::id()));
-        let paths = HudPaths {
-            plugin_root: root.clone(), state_root: root.join("state"), config_path: root.join("settings.json"),
-            home: root.clone(), codex_home: root.join("codex"), deepseek_home: root.join("deepseek"),
-            dsh_root: root.join("dsh"),
-        };
-        let now = time::now_ms();
-        let mut engine = Engine::new(paths.clone(), Settings::from(&crate::config::defaults()));
-        let day = paths.codex_home.join("sessions/2026/11/15");
-        std::fs::create_dir_all(&day).unwrap();
-        let path = day.join("rollout-2026-11-15T12-00-00-00000000-0000-0000-0000-000000000001.jsonl");
-        let header = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-0000-0000-000000000001\",\"originator\":\"Codex Desktop\",\"source\":\"vscode\",\"cwd\":\"D:/Example\"}}\n";
-        let split = header.len() / 2;
-        let mut writer = std::fs::File::create(&path).unwrap();
-        writer.write_all(&header[..split]).unwrap(); writer.flush().unwrap();
-        engine.on_paths(&[path.clone()], now);
-        writer.write_all(&header[split..]).unwrap();
-        writer.write_all(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t\"}}\n").unwrap();
-        writer.flush().unwrap();
-        engine.poll_hot(now + 250);
-        let view = engine.view(now + 250);
-        let result = (view.tasks.len(), view.tasks.first().map(|t| t.status));
-        drop(writer); drop(engine);
-        std::fs::remove_dir_all(root).unwrap();
-        assert_eq!(result, (1, Some("active")), "a growing new chat must appear before its first token-usage record");
-    }
-
-    #[test]
-    fn appearance_changes_do_not_reset_context_reminders() {
-        let root = std::env::temp_dir().join(format!("hud-settings-unit-{}", std::process::id()));
-        let paths = HudPaths {
-            plugin_root: root.clone(), state_root: root.join("state"), config_path: root.join("settings.json"),
-            home: root.clone(), codex_home: root.join("codex"), deepseek_home: root.join("deepseek"),
-            dsh_root: root.join("dsh"),
-        };
-        let mut settings = Settings::from(&crate::config::defaults());
-        settings.context_alerts_enabled = true;
-        let mut engine = Engine::new(paths, settings.clone());
-        let mut task = Task::new("sample".into(), PathBuf::new(), Source::Codex, codex::DEFAULT_PROFILE, 1, FileStamp::default());
-        task.context_level = 2;
-        task.context_alert_until = 50_000;
-        task.attention_reason = "context";
-        task.attention_until = 50_000;
-        engine.tasks.insert(task.key.clone(), task);
-        settings.font_size = 18.0;
-        engine.update_settings(settings.clone());
-        assert_eq!(engine.tasks["sample"].context_level, 2);
-        assert_eq!(engine.tasks["sample"].attention_until, 50_000);
-        settings.context_alerts_enabled = false;
-        engine.update_settings(settings);
-        assert_eq!(engine.tasks["sample"].context_level, 0);
-        assert_eq!(engine.tasks["sample"].attention_until, MIN);
-    }
-
-    #[test]
-    fn codex_account_uses_latest_windows_and_excludes_other_providers() {
-        let task = || Task::new(String::new(), PathBuf::new(), Source::Codex, codex::DEFAULT_PROFILE, 1, FileStamp::default());
-        let mut older = task();
-        older.allowance = codex::Allowance { at: 1000, five_hour: Some(80.0), weekly: Some(70.0) };
-        let mut newer = task();
-        newer.allowance = codex::Allowance { at: 2000, five_hour: Some(60.0), weekly: None };
-        // A hidden/dismissed task still carries an account-level reading.
-        newer.dismissed = true;
-        let mut deepseek = task();
-        deepseek.profile = codex::DEEPSEEK_PROFILE;
-        deepseek.allowance = codex::Allowance { at: 9000, five_hour: Some(1.0), weekly: None };
-        let mut harness = task();
-        harness.source = Source::Dsh;
-        harness.allowance = codex::Allowance { at: 9000, five_hour: Some(1.0), weekly: None };
-        let mut custom = task();
-        custom.profile = codex::DEFAULT_PROFILE;
-        custom.provider = "deepseek".into();
-        custom.allowance = codex::Allowance { at: 9000, five_hour: Some(1.0), weekly: None };
-        let tasks = [&older, &newer, &deepseek, &harness, &custom];
-        assert_eq!(codex_allowance(tasks.into_iter(), None), (Some(60.0), None, Some(2000)));
-
-        let official = allowance::Official { at: 3000, five_hour: None, weekly: Some(55.0) };
-        assert_eq!(codex_allowance(tasks.into_iter(), Some(&official)), (None, Some(55.0), Some(3000)));
-        // A previous official poll must not pin later live usage or a reset.
-        let stale = allowance::Official { at: 1500, five_hour: Some(100.0), weekly: Some(65.0) };
-        assert_eq!(codex_allowance(tasks.into_iter(), Some(&stale)), (Some(60.0), None, Some(2000)));
-        let mut reset = task();
-        reset.allowance = codex::Allowance { at: 4000, five_hour: Some(100.0), weekly: Some(100.0) };
-        assert_eq!(codex_allowance([&reset].into_iter(), Some(&official)), (Some(100.0), Some(100.0), Some(4000)));
-        assert_eq!(codex_allowance(std::iter::empty(), Some(&official)), (None, Some(55.0), Some(3000)));
-        assert_eq!(codex_allowance(std::iter::empty(), None), (None, None, None));
-    }
+        .max_by_key(|a| a.at).copied()
 }
 
 fn apply_codex(task: &mut Task, record: codex::Record, now: i64, settings: &Settings, pricing: &pricing::Catalog, costs: &mut pricing::CostBook, seq: &mut u32) -> bool {
@@ -1748,7 +1653,7 @@ fn apply_codex(task: &mut Task, record: codex::Record, now: i64, settings: &Sett
             snapshot.model = task.model.clone();
             snapshot.workspace = task.workspace.clone();
             task.allowance.apply(&mut snapshot);
-            snapshot.cost_usd = costs.observe(&task.key, &snapshot, pricing);
+            task.price(&mut snapshot, costs, pricing);
             task.snapshot = Some(snapshot);
             task.last_usage_at = usage.at.min(now);
             task.last_read_error_at = MIN;
@@ -1770,10 +1675,44 @@ fn turn_started(task: &mut Task, now: i64) {
     task.observed_activity = true;
 }
 
-fn apply_dsh_identity(task: &mut Task, projection: &dsh::Projection, archived: &HashSet<String>) {
+fn dsh_is_archived(archived: &HashSet<String>, id: &str) -> bool {
+    archived.iter().any(|suffix| !suffix.is_empty() && id.ends_with(suffix))
+}
+
+// The first readable checkpoint has identical semantics at startup and
+// after a partially written file. Never promote it to a baseline early.
+fn hydrate_dsh(task: &mut Task, projection: dsh::Projection, settings: &Settings, pricing: &pricing::Catalog, costs: &mut pricing::CostBook, now: i64) {
+    apply_dsh_identity(task, &projection);
+    task.speed.dsh(&projection, task.stamp.write_ms);
+    task.speed.refresh(now);
+    let at = if projection.last_message_at > 0 { projection.last_message_at } else { task.stamp.write_ms };
+    if let Some(mut snapshot) = projection.snapshot(at) {
+        task.price(&mut snapshot, costs, pricing);
+        task.snapshot = Some(snapshot);
+        task.last_usage_at = at;
+        task.observed_activity = true;
+    }
+    task.last_activity_at = task.last_activity_at.max(at);
+    if projection.turn_open {
+        task.turn_open = true;
+        if projection.waiting {
+            task.waiting_since = at;
+        }
+    } else if projection.last_turn > 0 {
+        // History tells where the conversation stands; no reminders for the past.
+        task.terminal = "completed";
+        task.terminal_at = at;
+        if at + (settings.terminal_hold_seconds * 1000.0) as i64 <= now {
+            task.exit_started = true;
+            task.exit_completed = true;
+        }
+    }
+    task.dsh = Some(Box::new(projection));
+}
+
+fn apply_dsh_identity(task: &mut Task, projection: &dsh::Projection) {
     task.identity_found = true;
     task.session_id = projection.session_id.clone();
-    task.internal = archived.iter().any(|id| projection.session_id.ends_with(id.as_str()));
     task.title = projection.title.clone();
     let workspace = projection.workspace();
     if !workspace.is_empty() {
@@ -1855,7 +1794,7 @@ fn update_context_alert(task: &mut Task, now: i64, settings: &Settings, seq: &mu
     task.attention_until = task.context_alert_until;
 }
 
-fn update_exit(task: &mut Task, now: i64, settings: &Settings, hold: bool) -> bool {
+fn update_exit(task: &mut Task, now: i64, settings: &Settings) -> bool {
     if task.terminal.is_empty() || task.terminal_at == MIN {
         if task.exit_started || task.exit_completed {
             task.reset_exit();
@@ -1863,7 +1802,7 @@ fn update_exit(task: &mut Task, now: i64, settings: &Settings, hold: bool) -> bo
         }
         return false;
     }
-    if hold || task.has_live_workers(now)
+    if task.has_live_workers(now)
         || task.exit_completed
         || task.notice_active(now)
         || task.attention_until > now
@@ -2014,5 +1953,181 @@ fn walk_jsonl(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
         } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("jsonl")) {
             out.push(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+
+    #[test]
+    fn live_worker_keeps_the_root_active_until_it_finishes() {
+        let mut settings = Settings::from(&crate::config::defaults());
+        settings.attention.completion_grace_seconds = 0;
+        let now = 10_000_000;
+        let mut task = Task::new("root".into(), PathBuf::new(), Source::Codex, codex::DEFAULT_PROFILE, 1, FileStamp::default());
+        task.identity_found = true;
+        task.worker_activity_at = now;
+        assert!(is_visible(&task, now, &settings, true));
+        assert_eq!(status_of(&task, false, now, &settings), "active");
+        assert_eq!(status_of(&task, true, now, &settings), "paused");
+        assert!(!is_visible(&task, now + DELEGATED_FRESH_MS + 1, &settings, true));
+
+        let mut seq = 0;
+        begin_completion(&mut task, String::new(), now, now, &settings, &mut seq);
+        assert_eq!(status_of(&task, false, now, &settings), "active");
+        task.worker_activity_at = MIN;
+        assert!(confirm_completion(&mut task, now + 1000, &settings, &mut seq));
+        assert_eq!(status_of(&task, false, now + 1000, &settings), "completed");
+    }
+
+    #[test]
+    fn settings_writes_do_not_revive_old_turns_and_new_work_resumes() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("hud-resume-{}", std::process::id()));
+        let paths = HudPaths {
+            plugin_root: root.clone(), state_root: root.join("state"), config_path: root.join("settings.json"),
+            home: root.clone(), codex_home: root.join("codex"), deepseek_home: root.join("deepseek"),
+            dsh_root: root.join("dsh"),
+        };
+        let day = paths.codex_home.join("sessions/2026/12/12");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = day.join("rollout-2026-12-12T12-00-00-00000000-0000-0000-0000-000000000012.jsonl");
+        let mut writer = std::fs::File::create(&path).unwrap();
+        let now = time::now_ms();
+        let old = time::utc_iso(now - 7 * 86_400_000);
+        let current = time::utc_iso(now);
+        let mut append = |event: serde_json::Value| writeln!(writer, "{event}").unwrap();
+        append(serde_json::json!({"type":"session_meta","payload":{"id":"00000000-0000-0000-0000-000000000012","source":"vscode"}}));
+        append(serde_json::json!({"type":"event_msg","timestamp":old,"payload":{"type":"task_started","turn_id":"old"}}));
+        append(serde_json::json!({"type":"event_msg","timestamp":old,"payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"used_percent":90}}}}));
+        append(serde_json::json!({"type":"event_msg","timestamp":old,"payload":{"type":"task_complete","turn_id":"old","last_agent_message":null}}));
+        let settings_event = serde_json::json!({"type":"event_msg","timestamp":current,"payload":{"type":"thread_settings_applied"}});
+        append(settings_event.clone());
+        let mut engine = Engine::new(paths.clone(), Settings::from(&crate::config::defaults()));
+        engine.full_scan(now);
+        engine.tasks.get_mut(&path_key(&path)).unwrap().runtime_activity_at = now;
+        assert!(engine.view(now).tasks.is_empty());
+        append(settings_event);
+        engine.poll_hot(now + 1);
+        assert!(engine.view(now + 1).tasks.is_empty());
+
+        append(serde_json::json!({"type":"event_msg","timestamp":current,"payload":{"type":"task_started","turn_id":"new"}}));
+        append(serde_json::json!({"type":"event_msg","timestamp":current,"payload":{"type":"token_count","rate_limits":{
+            "limit_id":"codex","primary":{"window_minutes":10080,"used_percent":5},"secondary":null
+        }}}));
+        engine.poll_hot(now + 2);
+        let view = engine.view(now + 2);
+        assert_eq!(view.tasks.len(), 1);
+        assert_eq!(view.tasks[0].status, "active");
+        assert_eq!(view.account.codex.unwrap().weekly(), Some(95.0));
+        assert_eq!(view.account.codex.unwrap().five_hour(), None);
+        let restored = codex::hydrate(&path, now + 2).unwrap();
+        assert_eq!(restored.allowance.weekly(), Some(95.0));
+        assert_eq!(restored.allowance.five_hour(), None);
+        drop(writer);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn discovery_retries_a_partially_written_session_header() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("hud-discovery-{}", std::process::id()));
+        let paths = HudPaths {
+            plugin_root: root.clone(), state_root: root.join("state"), config_path: root.join("settings.json"),
+            home: root.clone(), codex_home: root.join("codex"), deepseek_home: root.join("deepseek"),
+            dsh_root: root.join("dsh"),
+        };
+        let now = time::now_ms();
+        let mut engine = Engine::new(paths.clone(), Settings::from(&crate::config::defaults()));
+        let day = paths.codex_home.join("sessions/2026/11/15");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = day.join("rollout-2026-11-15T12-00-00-00000000-0000-0000-0000-000000000001.jsonl");
+        let header = b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"00000000-0000-0000-0000-000000000001\",\"originator\":\"Codex Desktop\",\"source\":\"vscode\",\"cwd\":\"D:/Example\"}}\n";
+        let split = header.len() / 2;
+        let mut writer = std::fs::File::create(&path).unwrap();
+        writer.write_all(&header[..split]).unwrap(); writer.flush().unwrap();
+        engine.on_paths(std::slice::from_ref(&path), now);
+        writer.write_all(&header[split..]).unwrap();
+        writer.write_all(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\",\"turn_id\":\"t\"}}\n").unwrap();
+        writer.flush().unwrap();
+        engine.poll_hot(now + 250);
+        let view = engine.view(now + 250);
+        let result = (view.tasks.len(), view.tasks.first().map(|t| t.status));
+        drop(writer); drop(engine);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(result, (1, Some("active")), "a growing new chat must appear before its first token-usage record");
+    }
+
+    #[test]
+    fn appearance_changes_do_not_reset_context_reminders() {
+        let root = std::env::temp_dir().join(format!("hud-settings-unit-{}", std::process::id()));
+        let paths = HudPaths {
+            plugin_root: root.clone(), state_root: root.join("state"), config_path: root.join("settings.json"),
+            home: root.clone(), codex_home: root.join("codex"), deepseek_home: root.join("deepseek"),
+            dsh_root: root.join("dsh"),
+        };
+        let mut settings = Settings::from(&crate::config::defaults());
+        settings.context_alerts_enabled = true;
+        let mut engine = Engine::new(paths, settings.clone());
+        let mut task = Task::new("sample".into(), PathBuf::new(), Source::Codex, codex::DEFAULT_PROFILE, 1, FileStamp::default());
+        task.context_level = 2;
+        task.context_alert_until = 50_000;
+        task.attention_reason = "context";
+        task.attention_until = 50_000;
+        engine.tasks.insert(task.key.clone(), task);
+        settings.font_size = 18.0;
+        engine.update_settings(settings.clone());
+        assert_eq!(engine.tasks["sample"].context_level, 2);
+        assert_eq!(engine.tasks["sample"].attention_until, 50_000);
+        settings.context_alerts_enabled = false;
+        engine.update_settings(settings);
+        assert_eq!(engine.tasks["sample"].context_level, 0);
+        assert_eq!(engine.tasks["sample"].attention_until, MIN);
+    }
+
+    #[test]
+    fn codex_account_uses_latest_windows_and_excludes_other_providers() {
+        use serde_json::json;
+        let reading = |at, five_hour: Option<f64>, weekly: Option<f64>| {
+            let doc = json!({
+                "primary": five_hour.map(|pct| json!({"usedPercent":100.0-pct,"windowDurationMins":300})),
+                "secondary": weekly.map(|pct| json!({"usedPercent":100.0-pct,"windowDurationMins":10080})),
+            });
+            codex::Allowance::parse(&doc, at).unwrap()
+        };
+        fn windows<'a>(tasks: impl Iterator<Item = &'a Task>, official: Option<&'a allowance::Official>) -> (Option<f64>,Option<f64>,Option<i64>) {
+            codex_allowance(tasks, official).map_or((None,None,None), |a| (a.five_hour(), a.weekly(), Some(a.at)))
+        }
+        let task = || Task::new(String::new(), PathBuf::new(), Source::Codex, codex::DEFAULT_PROFILE, 1, FileStamp::default());
+        let mut older = task();
+        older.allowance = reading(1000, Some(80.0), Some(70.0));
+        let mut newer = task();
+        newer.allowance = reading(2000, Some(60.0), None);
+        // A hidden/dismissed task still carries an account-level reading.
+        newer.dismissed = true;
+        let mut deepseek = task();
+        deepseek.profile = codex::DEEPSEEK_PROFILE;
+        deepseek.allowance = reading(9000, Some(1.0), None);
+        let mut harness = task();
+        harness.source = Source::Dsh;
+        harness.allowance = reading(9000, Some(1.0), None);
+        let mut custom = task();
+        custom.profile = codex::DEFAULT_PROFILE;
+        custom.provider = "deepseek".into();
+        custom.allowance = reading(9000, Some(1.0), None);
+        let tasks = [&older, &newer, &deepseek, &harness, &custom];
+        assert_eq!(windows(tasks.into_iter(), None), (Some(60.0), None, Some(2000)));
+
+        let official = reading(3000, None, Some(55.0));
+        assert_eq!(windows(tasks.into_iter(), Some(&official)), (None, Some(55.0), Some(3000)));
+        // A previous official poll must not pin later live usage or a reset.
+        let stale = reading(1500, Some(100.0), Some(65.0));
+        assert_eq!(windows(tasks.into_iter(), Some(&stale)), (Some(60.0), None, Some(2000)));
+        let mut reset = task();
+        reset.allowance = reading(4000, Some(100.0), Some(100.0));
+        assert_eq!(windows([&reset].into_iter(), Some(&official)), (Some(100.0), Some(100.0), Some(4000)));
+        assert_eq!(windows(std::iter::empty(), Some(&official)), (None, Some(55.0), Some(3000)));
+        assert_eq!(windows(std::iter::empty(), None), (None, None, None));
     }
 }

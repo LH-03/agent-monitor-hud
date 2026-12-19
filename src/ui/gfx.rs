@@ -242,8 +242,7 @@ unsafe fn build_path(sink: &ID2D1GeometrySink, data: &str) {
             tokens.push(std::mem::take(current));
         }
     };
-    let mut chars = data.chars().peekable();
-    while let Some(c) = chars.next() {
+    for c in data.chars() {
         if c.is_ascii_alphabetic() && c != 'e' && c != 'E' {
             flush(&mut current, &mut tokens);
             tokens.push(c.to_string());

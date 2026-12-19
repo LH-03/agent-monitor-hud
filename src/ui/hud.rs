@@ -164,7 +164,8 @@ pub fn can_open(t: &TaskView) -> bool {
     t.source == Source::Codex && t.client == "desktop"
 }
 
-fn icon_button_scaled(s: &Settings, id: u32, geometry: &str, color: &str, size: f32, margin: Th, tip: String, k: f32) -> El {
+fn icon_button_scaled(s: &Settings, id: u32, geometry: &str, color: &str, size: f32, margin: Th, tip: String) -> El {
+    let k = type_scale(s);
     El::border(tint(s, color, "#FF8A94A6", 0x08), Paint::None, 0.0, size * 0.28)
         .w(size)
         .h(size)
@@ -593,7 +594,7 @@ struct QuotaSource {
     note: String,
 }
 
-fn quota_sources(c: &Ctx, d: &crate::model::Snapshot, agy: Option<&crate::engine::antigravity_quota::Reading>, tasks: &[TaskView]) -> Vec<QuotaSource> {
+fn quota_sources(c: &Ctx, d: &crate::model::Snapshot, account: &crate::engine::AccountView, tasks: &[TaskView]) -> Vec<QuotaSource> {
     let s = c.s;
     let short5 = c.loc.get("quotaShortFiveHour").to_string();
     let short_week = c.loc.get("quotaShortWeek").to_string();
@@ -621,7 +622,38 @@ fn quota_sources(c: &Ctx, d: &crate::model::Snapshot, agy: Option<&crate::engine
             note: balance_note,
         },
     ];
-    if let Some(q) = agy {
+    if let Some(q) = account.codex {
+        use crate::engine::quota::{FIVE_HOURS, WEEK, Spending};
+        let codex = &mut sources[0];
+        let extra_enabled = s.field("fiveHourRemaining") || s.field("weeklyRemaining");
+        codex.windows = q.windows.iter().flatten().map(|w| {
+            let label = format::quota_label(w.minutes, c.loc);
+            let enabled = match w.minutes {
+                Some(FIVE_HOURS) => s.field("fiveHourRemaining"),
+                Some(WEEK) => s.field("weeklyRemaining"),
+                _ => extra_enabled,
+            };
+            (label.clone(), label, Some(w.remaining), enabled)
+        }).collect();
+        if let Some(Spending::Capped { remaining, .. }) = q.individual {
+            let label = c.sloc.get("quotaPersonal").to_string();
+            codex.windows.push((label.clone(), label, Some(remaining), extra_enabled));
+        }
+        if codex.windows.is_empty() {
+            codex.balance = q.credits.map(|credit| (format::credit_value(credit, c.sloc), extra_enabled));
+        }
+        let updated = c.sloc.get("quotaUpdatedAt").replace("{0}", &time::local_hm(q.at));
+        let details = format::codex_details(&q, c.sloc);
+        codex.note = if details.is_empty() { updated } else { format!("{updated} · {details}") };
+    }
+    if account.codex.is_none() && d.five_hour_remaining.is_none() && d.weekly_remaining.is_none() {
+        // While a plan is unknown, even a requested placeholder must not
+        // promise a specific period that the account might not have.
+        let label = c.sloc.get("quotaOther").to_string();
+        sources[0].windows = vec![(label.clone(), label, None,
+            s.field("fiveHourRemaining") || s.field("weeklyRemaining"))];
+    }
+    if let Some(q) = account.antigravity {
         let updated = c.sloc.get("quotaUpdatedAt").replace("{0}", &time::local_hm(q.at));
         let mut note = format!("Gemini · {updated}");
         for (label, window) in [(&short5, q.five_hour), (&short_week, q.weekly)] {
@@ -660,13 +692,13 @@ fn quota_sources(c: &Ctx, d: &crate::model::Snapshot, agy: Option<&crate::engine
 }
 
 /// Quota items: per-agent meters, compact readings, or classic labelled chips.
-fn quota_items(c: &Ctx, d: &crate::model::Snapshot, agy: Option<&crate::engine::antigravity_quota::Reading>, tasks: &[TaskView]) -> Vec<El> {
+fn quota_items(c: &Ctx, d: &crate::model::Snapshot, account: &crate::engine::AccountView, tasks: &[TaskView]) -> Vec<El> {
     let s = c.s;
     let k = type_scale(s);
     let hide = s.main.hide_empty;
     let compact = s.main.quota_style == "compact";
     let mut items = Vec::new();
-    for source in quota_sources(c, d, agy, tasks) {
+    for source in quota_sources(c, d, account, tasks) {
         // A missing window in a measured plan is unavailable, even when
         // placeholders are requested for accounts with no readings yet.
         let measured = source.windows.iter().any(|w| w.2.is_some());
@@ -674,6 +706,9 @@ fn quota_items(c: &Ctx, d: &crate::model::Snapshot, agy: Option<&crate::engine::
             .filter(|w| w.3 && (w.2.is_some() || (!hide && !measured)))
             .collect();
         let balance = source.balance.as_ref().filter(|b| b.1);
+        let balance_label = if source.source == Source::Codex { c.sloc.get("quotaCredits") } else { c.loc.get("quotaShortBalance") };
+        let standard_pair = windows.len() == 2 && windows[0].0 == c.loc.get("quotaShortFiveHour")
+            && windows[1].0 == c.loc.get("quotaShortWeek");
         if windows.is_empty() && balance.is_none() {
             continue;
         }
@@ -683,7 +718,7 @@ fn quota_items(c: &Ctx, d: &crate::model::Snapshot, agy: Option<&crate::engine::
                 items.push(metric_item(s, &format!("{} {short}", source.name), &text, value.and_then(quota_color)).tip(source.note.clone()));
             }
             if let Some((text, _)) = balance {
-                items.push(metric_item(s, &format!("{} {}", source.name, c.loc.get("quotaShortBalance")), text, None).tip(source.note.clone()));
+                items.push(metric_item(s, &format!("{} {}", source.name, balance_label), text, None).tip(source.note.clone()));
             }
             continue;
         }
@@ -708,7 +743,8 @@ fn quota_items(c: &Ctx, d: &crate::model::Snapshot, agy: Option<&crate::engine::
             if compact {
                 if i > 0 {
                     group.push(label_text(s, "/").m(scale_th(Th::new(6.0, 0.0, 6.0, 0.0), k)));
-                } else if windows.len() == 1 {
+                }
+                if !standard_pair {
                     group.push(label_text(s, short.clone()).m(scale_th(Th::new(0.0, 0.0, 4.0, 0.0), k)));
                 }
             } else {
@@ -728,8 +764,8 @@ fn quota_items(c: &Ctx, d: &crate::model::Snapshot, agy: Option<&crate::engine::
             group.push(value_text(s, text, color));
         }
         if let Some((text, _)) = balance {
-            tip.push(format!("{} {text}", c.loc.get("quotaShortBalance")));
-            if !compact { group.push(label_text(s, c.loc.get("quotaShortBalance")).m(Th::new(0.0, 0.0, (4.0 * k).round(), 0.0))); }
+            tip.push(format!("{balance_label} {text}"));
+            if !compact || source.source == Source::Codex { group.push(label_text(s, balance_label).m(Th::new(0.0, 0.0, (4.0 * k).round(), 0.0))); }
             group.push(value_text(s, text.clone(), None));
         }
         if !source.note.is_empty() {
@@ -765,11 +801,11 @@ fn rhythm_item(c: &Ctx, m: &MainModel) -> El {
         row.push(label_text(s, c.loc.get("todayLabel")).m(Th::new(0.0, 0.0, (5.0 * k).round(), 0.0)));
     }
     row.push(value_text(s, format::number(ledger.today_tokens, &s.number_format), None));
-    if s.main.rhythm_cost {
-        if let Some(cost) = ledger.today_cost.filter(|c| *c > 0.0) {
-            row.push(label_text(s, "\u{00B7}").m(Th::new((5.0 * k).round(), 0.0, (5.0 * k).round(), 0.0)));
-            row.push(value_text(s, format::cost(Some(cost)), None));
-        }
+    if s.main.rhythm_cost
+        && let Some(cost) = ledger.today_cost.filter(|c| *c > 0.0)
+    {
+        row.push(label_text(s, "\u{00B7}").m(Th::new((5.0 * k).round(), 0.0, (5.0 * k).round(), 0.0)));
+        row.push(value_text(s, format::cost(Some(cost)), None));
     }
     let tip = c.sloc.get("rhythmTooltip").replace("{0}", &n.to_string());
     let content = if s.layout == "cards" {
@@ -852,8 +888,10 @@ fn metrics_panel(c: &Ctx, m: &MainModel) -> El {
                 El::text(text, font(&s.theme.font_family, s.font_size, 600), solid(&s.foreground, "#FFFFFFFF", Role::Primary, s, "idle", false))
                     .va(Align::Center),
             );
-            if !view.paused && view.account.antigravity.is_some() {
-                for item in quota_items(c, &crate::model::Snapshot::default(), view.account.antigravity.as_ref(), &view.tasks) {
+            if !view.paused && !view.tasks.is_empty() {
+                let mut account = crate::model::Snapshot::default();
+                view.account.apply_to(&mut account);
+                for item in quota_items(c, &account, &view.account, &view.tasks) {
                     wrap.push(item);
                 }
             }
@@ -886,7 +924,7 @@ fn metrics_panel(c: &Ctx, m: &MainModel) -> El {
             items.push(status_item(c, &view.tasks));
         }
     }
-    items.extend(quota_items(c, display, view.account.antigravity.as_ref(), &view.tasks));
+    items.extend(quota_items(c, display, &view.account, &view.tasks));
     let gap = SPREAD_GAP * m.spread.0;
     for (i, mut item) in items.into_iter().enumerate() {
         if s.layout != "inline" && i > 0 {
@@ -913,7 +951,7 @@ fn agent_counts(tasks: &[TaskView]) -> Vec<(&'static str, usize)> {
     let mut groups: Vec<_> = [Source::Codex, Source::Dsh, Source::Antigravity].into_iter()
         .map(|source| (agent_short_name(source), tasks.iter().filter(|t| t.source == source).count()))
         .filter(|(_, count)| *count > 0).collect();
-    groups.sort_by(|a, b| b.1.cmp(&a.1));
+    groups.sort_by_key(|g| std::cmp::Reverse(g.1));
     groups
 }
 
@@ -1054,9 +1092,8 @@ pub(super) fn task_row(c: &Ctx, t: &TaskView, index: u32, detached: bool, row_ga
         (d.action_size * k).round(),
         scale_th(d.action_margin, k),
         c.sloc.get(if detached { "mergeTask" } else { "detachTask" }).into(),
-        k,
     );
-    let dismiss = icon_button_scaled(s, id(ROW_DISMISS), DISMISS, &s.muted, (d.action_size * k).round(), scale_th(d.dismiss_margin, k), c.sloc.get("dismissTask").into(), k);
+    let dismiss = icon_button_scaled(s, id(ROW_DISMISS), DISMISS, &s.muted, (d.action_size * k).round(), scale_th(d.dismiss_margin, k), c.sloc.get("dismissTask").into());
     let two_rows = detailed || s.list_style == "cards";
     let span = if two_rows { 2 } else { 1 };
     grid.push(dot.at(0, 0).span(span, 1));
@@ -1236,8 +1273,8 @@ pub fn build_bubble(c: &Ctx, t: &TaskView, collapsed: bool, manual: Option<(f32,
                 .va(Align::Center),
             );
         dock.push(El::vstack().child(header).child(details).va(Align::Center).at(0, 1));
-        dock.push(icon_button_scaled(s, ID_BUBBLE_MERGE, MERGE, &s.accent, (d.action_size * k).round(), scale_th(d.action_margin, k), c.sloc.get("mergeTask").into(), k).at(0, 2));
-        dock.push(icon_button_scaled(s, ID_BUBBLE_DISMISS, DISMISS, &s.muted, (d.action_size * k).round(), scale_th(d.dismiss_margin, k), c.sloc.get("closeTaskBubble").into(), k).at(0, 3));
+        dock.push(icon_button_scaled(s, ID_BUBBLE_MERGE, MERGE, &s.accent, (d.action_size * k).round(), scale_th(d.action_margin, k), c.sloc.get("mergeTask").into()).at(0, 2));
+        dock.push(icon_button_scaled(s, ID_BUBBLE_DISMISS, DISMISS, &s.muted, (d.action_size * k).round(), scale_th(d.dismiss_margin, k), c.sloc.get("closeTaskBubble").into()).at(0, 3));
     }
     let shell = El::border(
         style::surface(s, status, attention, c.image_available),
@@ -1403,24 +1440,37 @@ mod quota_tests {
             for child in &el.children { values.extend(text(child)); }
             values
         }
-        let items = quota_items(&c, &snapshot, None, &tasks);
+        let items = quota_items(&c, &snapshot, &Default::default(), &tasks);
         assert_eq!(items.len(), 2);
         assert_eq!(text(&items[0]), ["75%", "/", "80%"]);
         assert_eq!(text(&items[1]), ["¥23.50"]);
         snapshot.weekly_remaining = None;
-        assert_eq!(text(&quota_items(&c, &snapshot, None, &tasks)[0]), ["5h", "75%"]);
+        assert_eq!(text(&quota_items(&c, &snapshot, &Default::default(), &tasks)[0]), ["5h", "75%"]);
         snapshot.five_hour_remaining = None;
-        assert_eq!(quota_items(&c, &snapshot, None, &tasks).len(), 1);
+        assert_eq!(quota_items(&c, &snapshot, &Default::default(), &tasks).len(), 1);
         snapshot.weekly_remaining = Some(95.0);
         let mut weekly_settings = settings.clone();
         weekly_settings.main.hide_empty = false;
         let weekly_ctx = Ctx { s: &weekly_settings, ..c };
-        assert_eq!(text(&quota_items(&weekly_ctx, &snapshot, None, &tasks)[0]), ["周", "95%"]);
+        assert_eq!(text(&quota_items(&weekly_ctx, &snapshot, &Default::default(), &tasks)[0]), ["周", "95%"]);
+        let mut account = crate::engine::AccountView::default();
+        let limits = serde_json::json!({"primary":{"windowDurationMins":1440,"usedPercent":2},
+            "secondary":{"windowDurationMins":15,"usedPercent":100}});
+        account.codex = crate::engine::quota::Allowance::parse(&limits, 1000);
+        assert_eq!(text(&quota_items(&weekly_ctx, &snapshot, &account, &tasks)[0]), ["15m","0%","/","1d","98%"]);
+        account.codex = crate::engine::quota::Allowance::parse(&serde_json::json!({
+            "primary":null, "secondary":null, "credits":{"balance":"25.50"}
+        }), 1000);
+        assert_eq!(text(&quota_items(&weekly_ctx, &snapshot, &account, &tasks)[0]), ["积分","25.50"]);
+        account.codex = crate::engine::quota::Allowance::parse(&serde_json::json!({
+            "primary":null,"secondary":null
+        }), 1000);
+        assert_eq!(quota_items(&weekly_ctx, &snapshot, &account, &tasks).len(), 1);
         doc["mainBubble"]["quotaStyle"] = serde_json::json!("chips");
         let settings = Settings::from(&doc);
         let c = Ctx { s: &settings, loc: &catalog.zh, sloc: &catalog.zh, zh: &catalog.zh, en: &catalog.en, now: 1000, image_available: false };
         snapshot.five_hour_remaining = Some(11.0); snapshot.weekly_remaining = Some(80.0);
-        let chips = quota_items(&c, &snapshot, None, &tasks);
+        let chips = quota_items(&c, &snapshot, &Default::default(), &tasks);
         assert_eq!(text(&chips[0]), ["Codex 5h", "11%"]);
         assert_eq!(text(&chips[1]), ["Codex 周", "80%"]);
     }
@@ -1436,7 +1486,7 @@ mod quota_tests {
         tasks[1].status = "idle";
         tasks[2].source = Source::Dsh;
         tasks[2].status = "completed";
-        let visible = |tasks: &[TaskView]| quota_sources(&c, &snapshot, None, tasks).into_iter().map(|s| s.source).collect::<Vec<_>>();
+        let visible = |tasks: &[TaskView]| quota_sources(&c, &snapshot, &Default::default(), tasks).into_iter().map(|s| s.source).collect::<Vec<_>>();
         assert_eq!(visible(&tasks), vec![Source::Codex]);
         tasks[1].status = "waiting";
         assert_eq!(visible(&tasks), vec![Source::Codex, Source::Dsh]);

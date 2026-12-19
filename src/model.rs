@@ -33,9 +33,8 @@ pub struct Snapshot {
     pub allowance_at: Option<i64>,
     pub weekly_remaining: Option<f64>,
     pub five_hour_remaining: Option<f64>,
-    /// DeepSeek account balance (`¥23.50`), its amount and reading time.
+    /// DeepSeek account balance and its reading time.
     pub dsh_balance: Option<String>,
-    pub dsh_balance_value: Option<f64>,
     pub dsh_balance_at: Option<i64>,
     pub cost_usd: Option<f64>,
     /// Settled model throughput, updated at most every 30 s; source basis is

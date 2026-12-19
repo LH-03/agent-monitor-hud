@@ -38,7 +38,7 @@ Choose the layout here, then choose its lead: token metrics, activity rhythm or 
 
 Allowance style controls per-agent meters versus individual labeled readings. Only agents with active, listening or waiting tasks appear in the main bubble; completed and idle tasks do not keep an account group visible. The DeepSeek CLI profile belongs to the DeepSeek balance group. Hide missing readings removes unavailable account values, not zero balances. The waiting badge highlights tasks needing input. Extra spacing changes padding and gaps without scaling the type.
 
-Compact readings is an optional quota style: agent icon, 5-hour / weekly percentages, or just the DeepSeek Harness balance. It retains the same availability filters, colors and individual field switches as the meter style. With only one window visible, its short label remains to avoid ambiguity. Agent names are abbreviated as Codex, DSH and AGY only in the main bubble; other surfaces keep their full names.
+Compact readings show 5-hour and weekly percentages in that order when both are reported. A single period or a different pair keeps its labels. The account page separates credits, personal spending limits and earned resets from timed allowances. The preview follows the detected periods using synthetic amounts. Codex, DSH and AGY are short names for the main bubble.
 
 ## Tasks
 
@@ -62,7 +62,7 @@ Agent notices require the feature to be enabled. Permission, effect, color, inte
 
 ## Agents
 
-Source switches filter local task monitoring. Codex uses the newest account reading and shows the windows it reports. Weekly-only plans display a single weekly percentage. DeepSeek balance requires a saved key; its row distinguishes pending, successful and failed reads. Account updates refresh an open settings window even when there is no visible task. The key is stored separately from the settings document.
+Disabling a source removes its tasks and stops adding their usage. Turning it back on starts from the current counters. Pausing suspends collection and new account requests. Resuming runs a discovery scan. Replacing or clearing a DeepSeek key discards pending results from the previous key. The settings page reports save failures and the HUD keeps the current preview in memory.
 
 Codex uses the newest observation per quota window, with background reads every 30 seconds while active and every 2 minutes while idle. DeepSeek checks about every 5 seconds during activity and every minute idle, with debounced reads after usage changes or a turn ends. Opening Settings refreshes account readings with a short throttle.
 
@@ -74,7 +74,7 @@ The full prompt size, including cached tokens and cache writes, selects the long
 
 Cached reads, ordinary inputs and cache writes are priced separately. Codex reports cache-write tokens without a lifetime split, so the API-equivalent estimate uses the default 30-minute write rate when that count is reported. A zero or missing count cannot reveal unreported writes; a different lifetime or subscription account may have different actual charges. Existing Codex price checkpoints with previously unpriced writes are rebased to the standard short-context estimate once to avoid double-charging them.
 
-DeepSeek peak periods are 01:00–04:00 and 06:00–10:00 UTC on weekdays, excluding Chinese public holidays. Weekends and holidays are entirely off-peak. The bundled schedule contains the official 2026 holiday ranges and is independent of the PC time zone. A future year without a holiday calendar stays unknown during potential peak periods. Update the local catalog schedule when the official next-year calendar is available.
+DeepSeek peak periods are 01:00–04:00 and 06:00–10:00 UTC on weekdays, excluding Chinese public holidays. Weekends and holidays are entirely off-peak. The bundled schedule contains the official 2026 and 2027 holiday ranges and is independent of the PC time zone. A future year without a holiday calendar stays unknown during potential peak periods. Update the local catalog schedule when the official next-year calendar is available.
 
 Small local `price-checkpoints.json` records retain cumulative token/cost checkpoints across restarts, not message contents. Newly observed increments retain the applicable model/time rate; changing appearance or crossing a peak boundary does not reprice earlier tokens. Pre-observation Codex cumulative history remains a standard short-context estimate because tail hydration lacks complete per-request metadata. DeepSeek projections expose totals and the latest usage, so older multi-call history without timestamps remains `--`; skipped checkpoints crossing tariffs also stay unknown. A new session observed from its first call can accumulate time-based estimates. DSH uses its latest message metadata timestamp as the request-time approximation.
 

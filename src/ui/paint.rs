@@ -367,11 +367,10 @@ impl Painter {
                         let ft = flow_thickness;
                         self.stroke_round(rect.deflate(super::layout::Th::all(ft / 2.0)), (radius - ft / 2.0).max(0.0), &brush, ft);
                     }
-                } else if t > 0.0 {
-                    if let Some(brush) = self.paint_brush(stroke, rect) {
+                } else if t > 0.0
+                    && let Some(brush) = self.paint_brush(stroke, rect) {
                         self.stroke_round(rect.deflate(super::layout::Th::all(t / 2.0)), inner_radius, &brush, t);
                     }
-                }
             }
             Kind::Text { color, layout, .. } => {
                 if let (Some((layout, _)), Some(brush)) = (layout, self.paint_brush(color, rect)) {
@@ -394,11 +393,11 @@ impl Painter {
                     if let Some(brush) = self.paint_brush(fill, rect) {
                         self.target.FillEllipse(&e, &brush);
                     }
-                    if *thickness > 0.0 {
-                        if let Some(brush) = self.paint_brush(stroke, rect) {
-                            let inset = D2D1_ELLIPSE { radiusX: e.radiusX - thickness / 2.0, radiusY: e.radiusY - thickness / 2.0, ..e };
-                            self.target.DrawEllipse(&inset, &brush, *thickness, None);
-                        }
+                    if *thickness > 0.0
+                        && let Some(brush) = self.paint_brush(stroke, rect)
+                    {
+                        let inset = D2D1_ELLIPSE { radiusX: e.radiusX - thickness / 2.0, radiusY: e.radiusY - thickness / 2.0, ..e };
+                        self.target.DrawEllipse(&inset, &brush, *thickness, None);
                     }
                 }
             }
@@ -478,16 +477,16 @@ impl Painter {
             if let Some(brush) = self.paint_brush(fill, rect) {
                 self.target.FillGeometry(&geometry, &brush, None);
             }
-            if thickness > 0.0 {
-                if let Some(brush) = self.paint_brush(stroke, rect) {
-                    // In a Viewbox the pen scales with the geometry; a stretched
-                    // Path keeps its pen width in device units.
-                    let width = match fit {
-                        IconFit::Viewbox => thickness,
-                        IconFit::Uniform => thickness / scale,
-                    };
-                    self.target.DrawGeometry(&geometry, &brush, width, style.as_ref());
-                }
+            if thickness > 0.0
+                && let Some(brush) = self.paint_brush(stroke, rect)
+            {
+                // In a Viewbox the pen scales with the geometry; a stretched
+                // Path keeps its pen width in device units.
+                let width = match fit {
+                    IconFit::Viewbox => thickness,
+                    IconFit::Uniform => thickness / scale,
+                };
+                self.target.DrawGeometry(&geometry, &brush, width, style.as_ref());
             }
             self.target.SetTransform(&old);
         }

@@ -33,9 +33,9 @@ HUD、设置窗口和 MCP 服务共用同一个原生程序，不再打包 .NET 
 
 | Agent | 客户端 | 套餐 / 余额 |
 | --- | --- | --- |
-| **Codex** | 桌面端、VS Code、CLI、可选的独立 DeepSeek CLI Profile | 周额度，支持 5 小时额度的套餐会同时显示两项 |
+| **Codex** | 桌面端、VS Code、CLI、可选的独立 DeepSeek CLI Profile | 按账户实际返回的周期显示剩余额度，另列可用积分及个人上限 |
 | **DeepSeek Harness** | 桌面版 | API 余额（可选，需要你自己的 API Key） |
-| **Google Antigravity** | Antigravity 2 桌面端的本地对话 | Gemini 5 小时与周额度 |
+| **Google Antigravity** | Antigravity 2 桌面端的本地对话 | Gemini 当前可用的 5 小时或周额度 |
 
 每个任务前都有来源角标。
 

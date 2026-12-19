@@ -105,7 +105,8 @@ impl Catalog {
                 return;
             };
             let cached = num("cached_input_per_million").unwrap_or(input);
-            if input < 0.0 || output < 0.0 || cached < 0.0 {
+            let write = num("cache_write_30m_per_million").unwrap_or(input);
+            if input < 0.0 || output < 0.0 || cached < 0.0 || write < 0.0 || num("peak_multiplier").is_some_and(|m| m < 0.0) {
                 self.error = format!("negative rate for {name}");
                 return;
             }
@@ -115,7 +116,7 @@ impl Catalog {
                     input,
                     cached,
                     output,
-                    write_30m: num("cache_write_30m_per_million").unwrap_or(input),
+                    write_30m: write,
                 },
                 long: rates.get("long_context").and_then(|l| Some((l.get("above_input_tokens")?.as_i64()?, l.get("input_multiplier")?.as_f64()?, l.get("output_multiplier")?.as_f64()?))),
                 schedule: rates.get("peak_schedule").and_then(Value::as_str).unwrap_or("").into(),
@@ -216,7 +217,9 @@ impl From<&Snapshot> for Tokens {
 }
 impl Tokens {
     fn priced(self, r: Rate) -> f64 {
-        ((self.input - self.cached - self.write_30m).max(0) as f64 * r.input
+        // Delta accounting can reclassify input already charged at the
+        // fresh rate. In that case the fresh component is a credit.
+        ((self.input - self.cached - self.write_30m) as f64 * r.input
             + self.cached as f64 * r.cached + self.output as f64 * r.output
             + self.write_30m as f64 * r.write_30m) / 1_000_000.0
     }
@@ -232,7 +235,16 @@ impl Tokens {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Point { tokens: Tokens, cost: Option<f64>, at: i64, #[serde(default)] version: u8 }
+struct Point {
+    tokens: Tokens,
+    cost: Option<f64>,
+    at: i64,
+    #[serde(default)]
+    version: u8,
+    /// Only an unpriced first observation can be recovered at a single rate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retry_initial: bool,
+}
 
 /// Tiny persisted checkpoints, not conversation history. New increments keep
 /// their own model/time/context rate; restarts and tariff changes cannot reprice
@@ -245,9 +257,26 @@ impl CostBook {
         let points = fsx::read_text(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         Self { points, path, dirty: false, saved_at: 0 }
     }
+    /// Older builds keyed price points by full log path. Move each point
+    /// lazily when its session is seen, including after a client upgrade.
+    pub fn adopt_key(&mut self, path: &str, key: &str) {
+        if path == key { return; }
+        if let Some(legacy) = self.points.remove(path) {
+            if self.points.get(key).is_none_or(|current| legacy.at > current.at) {
+                self.points.insert(key.to_owned(), legacy);
+            }
+            self.dirty = true;
+        }
+    }
+
     pub fn observe(&mut self, key: &str, s: &Snapshot, catalog: &Catalog) -> Option<f64> {
         let tokens = Tokens::from(s);
+        if tokens.input < 0 || tokens.cached < 0 || tokens.write_30m < 0 || tokens.output < 0
+            || tokens.cached.saturating_add(tokens.write_30m) > tokens.input { return None; }
         let prior = self.points.get(key);
+        // A re-send can leave two files for one conversation. Never move
+        // a newer price checkpoint back to an older copy's counters.
+        if prior.is_some_and(|p| p.at > s.timestamp && p.tokens != tokens) { return None; }
         let initial_cost = || {
             if tokens.input == s.input && tokens.output == s.output {
                 catalog.call(&s.model, tokens, s.input, s.timestamp)
@@ -255,17 +284,19 @@ impl CostBook {
                 catalog.estimate(s)
             }
         };
-        // A newly added model can now price a checkpoint saved without a rate.
-        // Use the same estimate as a first sighting and preserve known costs.
-        let recovered = prior.filter(|p| p.cost.is_none()).and_then(|_| initial_cost());
-        if let Some(p) = prior.filter(|p| p.tokens == tokens && recovered.is_none()) { return p.cost; }
+        // A corrected model label can price the same first observation.
+        // It cannot price an intervening unknown model or a gap that spanned
+        // two tariffs. Those histories must stay unknown even after restart.
+        let mut retry_initial = prior.is_none();
+        if let Some(p) = prior.filter(|p| p.tokens == tokens) {
+            if p.cost.is_some() || (p.version >= 2 && !p.retry_initial) { return p.cost; }
+            retry_initial = true;
+        }
         // Old checkpoints priced Codex cache writes as ordinary input. Rebase
         // those once using the same documented short-context estimate as a
         // newly observed history, rather than charging those writes twice.
         let legacy_writes = prior.is_some_and(|p| p.version == 0) && tokens.write_30m > 0;
-        let cost = if recovered.is_some() {
-            recovered
-        } else if legacy_writes && catalog.write_30m_changes_price(&s.model) {
+        let cost = if retry_initial || (legacy_writes && catalog.write_30m_changes_price(&s.model)) {
             initial_cost()
         } else { match prior.and_then(|p| {
             let mut old = p.tokens;
@@ -281,16 +312,17 @@ impl CostBook {
             },
             None => initial_cost(),
         }};
-        self.points.insert(key.to_owned(), Point { tokens, cost, at: s.timestamp, version: 1 });
+        self.points.insert(key.to_owned(), Point {
+            tokens, cost, at: s.timestamp, version: 2, retry_initial: cost.is_none() && retry_initial,
+        });
         self.dirty = true;
         cost
     }
     pub fn save(&mut self, now: i64, force: bool) {
         if !self.dirty || (!force && now - self.saved_at < 60_000) { return; }
         self.points.retain(|_, p| now - p.at < 30 * 86_400_000);
-        if let Ok(text) = serde_json::to_string(&self.points) {
-            if fsx::write_atomic(&self.path, text.as_bytes()).is_ok() { self.dirty = false; self.saved_at = now; }
-        }
+        if let Ok(text) = serde_json::to_string(&self.points)
+            && fsx::write_atomic(&self.path, text.as_bytes()).is_ok() { self.dirty = false; self.saved_at = now; }
     }
 }
 
@@ -357,7 +389,7 @@ mod tests {
     #[test]
     fn prices_cache_reads_writes_and_fresh_input_separately() {
         let c = Catalog::load("", std::path::Path::new("."));
-        let tokens = Tokens { input: 100_000, cached: 40_000, write_30m: 30_000, output: 10_000, ..Default::default() };
+        let tokens = Tokens { input: 100_000, cached: 40_000, write_30m: 30_000, output: 10_000 };
         let at = crate::util::time::parse_iso("2026-10-27T02:00:00Z").unwrap();
         let codex = c.call("gpt-6.1-sol", tokens, 100_000, at).unwrap();
         assert!((codex - (30_000.0*2.0 + 40_000.0*0.1 + 30_000.0*2.5 + 10_000.0*10.0)/1_000_000.0).abs() < 1e-12);
@@ -374,7 +406,6 @@ mod tests {
             cached: 40_000,
             write_30m: 30_000,
             output: 10_000,
-            ..Default::default()
         };
         for (model, short, long) in [
             ("gpt-6.3-astra", 0.956, 1.712),
@@ -407,6 +438,34 @@ mod tests {
     }
 
     #[test]
+    fn revised_cache_buckets_replace_the_fresh_rate() {
+        let c = Catalog::load("", std::path::Path::new("."));
+        let mut book = CostBook { points: HashMap::new(), path: PathBuf::new(), dirty: false, saved_at: 0 };
+        let mut s = Snapshot { model: "gpt-6.2-sol".into(), input: 100_000, task_input:100_000, ..Default::default() };
+        assert_eq!(book.observe("revised",&s,&c), Some(0.2));
+        s.task_cached=40_000;
+        s.task_cache_write_30m=30_000;
+        let revised=book.observe("revised",&s,&c).unwrap();
+        assert!((revised - 0.139).abs()<1e-10);
+        assert_eq!(book.observe("revised",&s,&c),Some(revised));
+    }
+
+    #[test]
+    fn switching_back_to_a_priced_model_does_not_reprice_unknown_history() {
+        let c = Catalog::load("", std::path::Path::new("."));
+        let mut book = CostBook { points: HashMap::new(), path: PathBuf::new(), dirty: false, saved_at: 0 };
+        let mut s = Snapshot { model: "gpt-6.3-astra".into(), input: 1000, task_input:1000, ..Default::default() };
+        assert!(book.observe("mixed",&s,&c).is_some());
+        s.task_input += 1000;
+        s.model = "not-yet-priced".into();
+        assert_eq!(book.observe("mixed",&s,&c),None);
+        s.task_input += 1000;
+        s.model = "gpt-6-luna".into();
+        assert_eq!(book.observe("mixed",&s,&c),None);
+        assert_eq!(book.observe("mixed",&s,&c),None);
+    }
+
+    #[test]
     fn old_checkpoint_rebases_writes_without_double_charging() {
         let c = Catalog::load("", std::path::Path::new("."));
         let old: Point = serde_json::from_str(r#"{"tokens":{"input":100000,"cached":40000,"output":10000},"cost":0.224,"at":1}"#).unwrap();
@@ -424,8 +483,8 @@ mod tests {
     fn request_tiers_and_deepseek_clock_boundaries() {
         let c = Catalog::load("", std::path::Path::new("."));
         let tokens = Tokens { input: 1_000_000, cached: 500_000, output: 100_000, ..Default::default() };
-        let at = |s| crate::util::time::parse_iso(s).unwrap();
-        let rate = |model, prompt, date| c.call(model, tokens, prompt, at(date)).unwrap();
+        let at = |s: &str| crate::util::time::parse_iso(s).unwrap();
+        let rate = |model: &str, prompt, date: &str| c.call(model, tokens, prompt, at(date)).unwrap();
         assert!((rate("gpt-6.1-sol", 272_000, "2026-10-27T01:00:00Z") - 2.05).abs() < 1e-9);
         assert!((rate("gpt-6.1-sol", 272_001, "2026-10-27T01:00:00Z") - 3.6).abs() < 1e-9);
         assert!((rate("gpt-6.1-terra", 272_000, "2026-10-27T01:00:00Z") - 1.025).abs() < 1e-9);
@@ -437,7 +496,11 @@ mod tests {
         for date in ["2026-10-27T04:00:00Z", "2026-10-27T10:00:00Z", "2026-10-24T02:00:00Z", "2026-10-01T02:00:00Z", "2026-02-23T06:00:00Z"] {
             assert!((rate("deepseek-v4-flash", 200_000, date) - low).abs() < 1e-9);
         }
-        assert!(c.call("deepseek-flash", tokens, 200_000, at("2027-01-04T02:00:00Z")).is_none());
+        assert_eq!(rate("deepseek-v4.1-flash-1214", 200_000, "2027-01-04T02:00:00Z"), low * 2.0);
+        for date in ["2027-01-01", "2027-02-05", "2027-04-05", "2027-05-05", "2027-06-09", "2027-09-15", "2027-10-07"] {
+            assert_eq!(rate("deepseek-flash", 200_000, &format!("{date}T02:00:00Z")), low);
+        }
+        assert!(c.call("deepseek-flash", tokens, 200_000, at("2028-01-04T02:00:00Z")).is_none());
         for model in ["gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
             "deepseek-v4-pro-0813"] {
             assert!(c.call(model, tokens, 200_000, at("2026-10-27T12:00:00Z")).is_some(), "{model}");
@@ -461,10 +524,13 @@ mod tests {
         book.save(s.timestamp, true);
         let mut loaded = CostBook::load(&root);
         assert_eq!(loaded.observe("s1", &s, &c), Some(both));
+        loaded.adopt_key("s1", "session");
+        assert_eq!(loaded.observe("session", &s, &c), Some(both));
+        assert!(!loaded.points.contains_key("s1"));
         assert!(loaded.observe("unknown-history", &s, &c).is_none());
         s.task_input += 2000; s.task_output += 200;
         s.timestamp = crate::util::time::parse_iso("2026-10-27T06:01:00Z").unwrap();
-        assert!(loaded.observe("s1", &s, &c).is_none()); // skipped calls span an off-peak interval
+        assert!(loaded.observe("session", &s, &c).is_none()); // skipped calls span an off-peak interval
         std::fs::remove_dir_all(root).unwrap();
     }
 }

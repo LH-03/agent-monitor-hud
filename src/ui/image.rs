@@ -1,5 +1,4 @@
-//! Local PNG/JPG theme backgrounds through WIC (decoded at most 1920 px wide,
-//! like the old `DecodePixelWidth`).
+//! Local PNG/JPG theme backgrounds, capped on both axes for each surface.
 
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, ID2D1RenderTarget};
 use windows::Win32::Graphics::Imaging::*;
@@ -15,10 +14,12 @@ pub fn load(target: &ID2D1RenderTarget, path: &str) -> Option<ID2D1Bitmap> {
         let frame = decoder.GetFrame(0).ok()?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).ok()?;
-        let source: IWICBitmapSource = if w > 1920 {
+        if w == 0 || h == 0 { return None; }
+        let source: IWICBitmapSource = if w.max(h) > 1920 {
             let scaler = factory.CreateBitmapScaler().ok()?;
-            let nh = ((h as f64) * 1920.0 / w as f64).round().max(1.0) as u32;
-            scaler.Initialize(&frame, 1920, nh, WICBitmapInterpolationModeFant).ok()?;
+            let scale = 1920.0 / w.max(h) as f64;
+            let fit = |dimension: u32| (dimension as f64 * scale).round().max(1.0) as u32;
+            scaler.Initialize(&frame, fit(w), fit(h), WICBitmapInterpolationModeFant).ok()?;
             scaler.into()
         } else {
             frame.into()

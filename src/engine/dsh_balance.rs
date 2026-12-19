@@ -7,11 +7,9 @@ use windows::core::w;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Balance {
-    /// "CNY" or "USD".
-    pub currency: String,
-    pub total: f64,
-    pub granted: f64,
-    pub topped_up: f64,
+    // The API can return more than one wallet. Keep their units separate.
+    cny: Option<f64>,
+    usd: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,15 +23,15 @@ pub enum Failure {
 pub fn parse(body: &str) -> Result<Balance, Failure> {
     let doc: Value = serde_json::from_str(body).map_err(|_| Failure::Unexpected)?;
     let infos = doc.get("balance_infos").and_then(Value::as_array).ok_or(Failure::Unexpected)?;
-    let num = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| x.as_f64())).unwrap_or(0.0);
-    // Prefer CNY (the default wallet), else the first listed currency.
-    let pick = infos.iter().find(|i| i.get("currency").and_then(Value::as_str) == Some("CNY")).or_else(|| infos.first()).ok_or(Failure::Unexpected)?;
-    Ok(Balance {
-        currency: pick.get("currency").and_then(Value::as_str).unwrap_or("CNY").to_string(),
-        total: num(pick, "total_balance"),
-        granted: num(pick, "granted_balance"),
-        topped_up: num(pick, "topped_up_balance"),
-    })
+    let wallet = |currency: &str| {
+        infos.iter().filter(|entry| entry["currency"] == currency)
+            .filter_map(|entry| entry.get("total_balance"))
+            .filter_map(|value| value.as_f64().or_else(|| value.as_str()?.trim().parse().ok()))
+            .find(|n| n.is_finite())
+    };
+    let balance = Balance { cny: wallet("CNY"), usd: wallet("USD") };
+    if balance.cny.is_none() && balance.usd.is_none() { return Err(Failure::Unexpected); }
+    Ok(balance)
 }
 
 pub fn fetch(api_key: &str) -> Result<Balance, Failure> {
@@ -44,8 +42,12 @@ pub fn fetch(api_key: &str) -> Result<Balance, Failure> {
 
 /// Short display string: `¥23.50` / `$4.20`.
 pub fn format(balance: &Balance) -> String {
-    let symbol = if balance.currency == "USD" { "$" } else { "¥" };
-    format!("{symbol}{:.2}", balance.total)
+    match (balance.cny, balance.usd) {
+        (Some(yuan), Some(dollars)) => format!("¥{yuan:.2} · ${dollars:.2}"),
+        (Some(yuan), None) => format!("¥{yuan:.2}"),
+        (None, Some(dollars)) => format!("${dollars:.2}"),
+        _ => "--".into(),
+    }
 }
 
 #[cfg(test)]
@@ -56,10 +58,18 @@ mod tests {
     fn parses_official_shape() {
         let body = r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"110.00","granted_balance":"10.00","topped_up_balance":"100.00"}]}"#;
         let b = parse(body).unwrap();
-        assert_eq!(b.currency, "CNY");
-        assert_eq!(b.total, 110.0);
+        assert_eq!(b.cny, Some(110.0));
         assert_eq!(format(&b), "¥110.00");
         assert_eq!(parse("{}"), Err(Failure::Unexpected));
+        for total in ["NaN", "inf", "missing"] {
+            let body = serde_json::json!({"balance_infos":[{"currency":"USD","total_balance":total}]});
+            assert_eq!(parse(&body.to_string()), Err(Failure::Unexpected));
+        }
+        let zero = parse(r#"{"balance_infos":[{"currency":"USD","total_balance":"0"}]}"#).unwrap();
+        assert_eq!(format(&zero), "$0.00");
+        let both = parse(r#"{"balance_infos":[{"currency":"USD","total_balance":4.2},{"currency":"CNY","total_balance":"0"}]}"#).unwrap();
+        assert_eq!(format(&both), "¥0.00 · $4.20");
+        assert!(parse(r#"{"balance_infos":[{"total_balance":555}]}"#).is_err());
     }
 
     /// Network check: an invalid key must come back as Unauthorized.

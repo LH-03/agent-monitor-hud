@@ -28,12 +28,12 @@ pub fn load(paths: &HudPaths, extra_languages: &[String]) -> Value {
                 if !had_multi {
                     result["monitorScope"] = Value::from("aggregate");
                 }
-                if !had_bubble_fields {
-                    if let Some(Value::Object(legacy)) = legacy_task_fields {
-                        for field in ["model", "callTotal", "taskTotal", "updated"] {
-                            if let Some(Value::Bool(enabled)) = legacy.get(field) {
-                                set(&mut result, &["multiTask", "bubbleFields", field], Value::Bool(*enabled));
-                            }
+                if !had_bubble_fields
+                    && let Some(Value::Object(legacy)) = legacy_task_fields
+                {
+                    for field in ["model", "callTotal", "taskTotal", "updated"] {
+                        if let Some(Value::Bool(enabled)) = legacy.get(field) {
+                            set(&mut result, &["multiTask", "bubbleFields", field], Value::Bool(*enabled));
                         }
                     }
                 }
@@ -360,6 +360,15 @@ pub struct Sources {
     pub deepseek_cli: bool,
     pub dsh: bool,
     pub antigravity: bool,
+}
+
+impl Sources {
+    pub fn codex_account(&self) -> bool {
+        self.desktop || self.vscode || self.default_cli
+    }
+    pub fn deepseek_account(&self) -> bool {
+        self.dsh || self.deepseek_cli
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

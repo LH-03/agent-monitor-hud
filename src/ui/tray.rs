@@ -76,7 +76,7 @@ impl Tray {
         };
         unsafe {
             let instance = GetModuleHandleW(None).ok();
-            data.hIcon = LoadIconW(instance.map(|m| m.into()), PCWSTR(1 as *const u16)).unwrap_or_default();
+            data.hIcon = LoadIconW(instance.map(|m| m.into()), PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default();
         }
         fill(&mut data.szTip, tip);
         data

@@ -71,7 +71,8 @@ pub fn parse_identity(line: &[u8]) -> Option<Identity> {
         id = str_of(payload, "session_id").to_string();
     }
     let source = payload.get("source");
-    let internal = source.and_then(Value::as_object).is_some_and(|s| s.contains_key("subagent"));
+    let internal = source.and_then(Value::as_object).is_some_and(|s| s.contains_key("subagent"))
+        || matches!(source.and_then(Value::as_str), Some("subagent" | "guardian_review"));
     let source_name = source.and_then(Value::as_str).unwrap_or("");
     let originator = str_of(payload, "originator");
     let client = if originator.eq_ignore_ascii_case("codex_vscode") || originator.eq_ignore_ascii_case("Codex VS Code") {
@@ -95,20 +96,18 @@ pub fn parse_identity(line: &[u8]) -> Option<Identity> {
 }
 
 pub fn read_identity(path: &Path) -> Identity {
-    let mut found = Identity::default();
-    let mut reader = jsonl::IncrementalReader::default();
-    let mut lines = 0;
-    // The header is the first record; tolerate a few leading records.
-    let _ = reader.read_appended(path, 1024 * 1024, |line| {
-        if found.found || lines >= 64 {
-            return;
-        }
-        lines += 1;
-        if let Some(identity) = parse_identity(line) {
-            found = identity;
-        }
-    });
-    found
+    use std::io::{BufRead, BufReader, Read};
+    let Ok(file) = crate::util::fsx::open_shared(path) else { return Identity::default() };
+    // Most files start with a short header. Stop at that newline instead of
+    // allocating and feeding the first MiB of every rollout on discovery.
+    let mut reader = BufReader::new(file.take(jsonl::MAX_RECORD_BYTES as u64));
+    let mut line = Vec::new();
+    for _ in 0..64 {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).is_err() || !line.ends_with(b"\n") { break; }
+        if let Some(identity) = parse_identity(&line) { return identity; }
+    }
+    Identity::default()
 }
 
 /// Inspect only the worker's last turn boundary. Treat an empty completion
@@ -149,24 +148,7 @@ pub enum Record {
     Allowance(Allowance),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Allowance {
-    pub at: i64,
-    pub weekly: Option<f64>,
-    pub five_hour: Option<f64>,
-}
-
-impl Allowance {
-    pub fn available(&self) -> bool {
-        self.weekly.is_some() || self.five_hour.is_some()
-    }
-
-    pub fn apply(&self, snapshot: &mut Snapshot) {
-        snapshot.weekly_remaining = self.weekly;
-        snapshot.five_hour_remaining = self.five_hour;
-        snapshot.allowance_at = self.available().then_some(self.at);
-    }
-}
+pub use super::quota::Allowance;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Usage {
@@ -207,13 +189,9 @@ impl Usage {
                 0.0
             },
             active_tasks: 1,
-            allowance_at: if self.allowance.weekly.is_some() || self.allowance.five_hour.is_some() {
-                Some(self.allowance.at)
-            } else {
-                None
-            },
-            weekly_remaining: self.allowance.weekly,
-            five_hour_remaining: self.allowance.five_hour,
+            allowance_at: self.allowance.available().then_some(self.allowance.at),
+            weekly_remaining: self.allowance.weekly(),
+            five_hour_remaining: self.allowance.five_hour(),
             ..Default::default()
         }
     }
@@ -227,40 +205,12 @@ fn int(v: &Value, key: &str) -> Option<i64> {
     }
 }
 
-fn float(v: &Value, key: &str) -> Option<f64> {
-    match v.get(key)? {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok(),
-        _ => None,
-    }
-}
-
 fn timestamp(root: &Value) -> Option<i64> {
     time::parse_iso(root.get("timestamp")?.as_str()?)
 }
 
 fn parse_allowance(payload: &Value, at: i64) -> Allowance {
-    let mut allowance = Allowance { at, ..Default::default() };
-    let Some(limits) = payload.get("rate_limits").filter(|v| v.is_object()) else { return allowance };
-    // Non-Codex windows (e.g. a base-model "gpt-reserve" limit) must not
-    // overwrite the account's Codex allowance.
-    if let Some(id) = limits.get("limit_id").and_then(Value::as_str) {
-        if !id.trim().is_empty() && !id.eq_ignore_ascii_case("codex") {
-            return allowance;
-        }
-    }
-    for window in ["primary", "secondary"] {
-        let Some(w) = limits.get(window).filter(|v| v.is_object()) else { continue };
-        let (Some(used), Some(minutes)) = (float(w, "used_percent"), int(w, "window_minutes")) else { continue };
-        let remaining = ((100.0 - used) * 10.0).round() / 10.0;
-        let remaining = remaining.clamp(0.0, 100.0);
-        if minutes >= 10_080 {
-            allowance.weekly = Some(remaining);
-        } else if (240..=360).contains(&minutes) {
-            allowance.five_hour = Some(remaining);
-        }
-    }
-    allowance
+    payload.get("rate_limits").and_then(|limits| Allowance::parse(limits, at)).unwrap_or_default()
 }
 
 fn visible_message(payload: &Value) -> bool {
@@ -337,7 +287,8 @@ pub fn parse_record(line: &[u8], now: i64) -> Option<Record> {
                 task_cached: int(total, "cached_input_tokens").unwrap_or(cached),
                 task_output: int(total, "output_tokens").unwrap_or(output),
                 task_cache_write: int(total, "cache_write_input_tokens").unwrap_or(0),
-                task_total: int(total, "total_tokens").unwrap_or(0),
+                task_total: int(total, "total_tokens").filter(|v| *v > 0).unwrap_or_else(||
+                    int(total, "input_tokens").unwrap_or(input).saturating_add(int(total, "output_tokens").unwrap_or(output))),
                 context_window: int(info, "model_context_window").unwrap_or(0),
                 allowance,
             })))

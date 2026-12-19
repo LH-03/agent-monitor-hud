@@ -46,15 +46,20 @@ pub fn run(args: &[String]) -> i32 {
     display.weekly_remaining = Some(80.0);
     display.five_hour_remaining = Some(75.0);
     display.dsh_balance = Some("¥23.50".into());
-    display.dsh_balance_value = Some(23.5);
     let ledger = crate::engine::ledger::LedgerView {
         today_tokens: 2_413_000,
         today_cost: Some(18.4),
-        minutes: (0..crate::engine::ledger::MINUTES as i64).map(|i| ((i * 37 % 11) * 900 + (i % 7) * 400) as i64).collect(),
+        minutes: (0..crate::engine::ledger::MINUTES as i64).map(|i| (i * 37 % 11) * 900 + (i % 7) * 400).collect(),
     };
     let view = View { revision: 1, tasks: tasks.clone(), overall_status: "active", display: Some(display), initial_scan_complete: true, paused: false, ledger, account: Default::default() };
     let scenes = args.get(2).map(String::as_str).unwrap_or("all");
     let wanted = |name: &str| scenes == "all" || scenes.split(',').any(|s| s == name);
+    if wanted("quota-review")
+        && let Err(e) = quota_review(&gfx, &catalog, now, &out.join("quota-review.png"))
+    {
+        eprintln!("quota review: {e}");
+        return 1;
+    }
     if wanted("density-review") {
         let mut review = view.clone();
         let mut task = synthetic(1, now);
@@ -82,7 +87,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         if let Some(s) = review.display.as_mut() {
             s.five_hour_remaining = Some(8.0); s.weekly_remaining = Some(85.0);
-            s.dsh_balance = Some("¥23.50".into()); s.dsh_balance_value = Some(23.50);
+            s.dsh_balance = Some("¥23.50".into());
         }
         for count in [1, 6] {
             review.tasks = if count == 1 { vec![task.clone()] } else { review_tasks.clone() };
@@ -146,7 +151,7 @@ pub fn run(args: &[String]) -> i32 {
         }
         for theme in ["default", "dark"] {
             let mut document = config::defaults();
-            document["multiTask"]["displayMode"] = Value::from(if mode == "bubble" { "summary" } else if mode == "summary" { "summary" } else { "list" });
+            document["multiTask"]["displayMode"] = Value::from(if matches!(mode, "bubble" | "summary") { "summary" } else { "list" });
             document["behavior"]["idleIndicator"]["enabled"] = Value::from(false);
             document["animateUpdates"] = Value::from(false);
             document["language"] = Value::from("zh-CN");
@@ -189,14 +194,15 @@ pub fn run(args: &[String]) -> i32 {
                 }
                 "sources" => {
                     // One row per source family: Codex desktop / VS Code / CLI,
-                    // Codex DeepSeek profile, DeepSeek Harness.
+                    // Codex DeepSeek profile, DeepSeek Harness and Antigravity.
                     let mut mixed = view.clone();
-                    let kinds: [(Source, &'static str, &'static str, &str); 5] = [
+                    let kinds: [(Source, &'static str, &'static str, &str); 6] = [
                         (Source::Codex, "desktop", "default", "openai"),
                         (Source::Codex, "vscode", "default", "openai"),
                         (Source::Codex, "cli", "default", "openai"),
                         (Source::Codex, "cli", crate::engine::codex::DEEPSEEK_PROFILE, "deepseek"),
                         (Source::Dsh, "dsh-desktop", "dsh", "deepseek"),
+                        (Source::Antigravity, "antigravity-desktop", "antigravity", "google"),
                     ];
                     mixed.tasks = kinds
                         .iter()
@@ -207,6 +213,10 @@ pub fn run(args: &[String]) -> i32 {
                             t.client = client;
                             t.profile = profile;
                             t.provider = provider.to_string();
+                            if let Some(snapshot) = t.snapshot.as_mut() {
+                                if *source == Source::Antigravity { snapshot.model = "Gemini 4 Neon".into(); }
+                                if *provider == "deepseek" { snapshot.model = "deepseek-flash".into(); }
+                            }
                             t
                         })
                         .collect();
@@ -230,6 +240,53 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+/// Render actual summary components from synthetic account payloads. This
+/// exercises the protocol, period labels and all three presentation styles.
+fn quota_review(gfx: &Gfx, catalog: &Catalog, now: i64, path: &Path) -> windows::core::Result<()> {
+    use super::layout::{Align, Len, Paint, Th};
+    use super::color::Color;
+    use crate::engine::quota::Allowance;
+    use serde_json::json;
+    let cases = [
+        ("仅周额度",json!({"primary":{"windowDurationMins":10080,"usedPercent":7}})),
+        ("仅 5 小时",json!({"secondary":{"windowDurationMins":300,"usedPercent":100}})),
+        ("双窗口",json!({"primary":{"windowDurationMins":10080,"usedPercent":25},"secondary":{"windowDurationMins":300,"usedPercent":82}})),
+        ("其他周期",json!({"primary":{"windowDurationMins":15,"usedPercent":32},"secondary":{"windowDurationMins":1440,"usedPercent":50}})),
+        ("仅积分",json!({"credits":{"hasCredits":true,"balance":"35.25"}})),
+        ("个人上限",json!({"individualLimit":{"limit":"500","remainingPercent":62}})),
+    ];
+    let styles = [("groups","分组"),("compact","简洁读数"),("chips","纯标签")];
+    let mut grid = El::grid(vec![Len::Auto;4],vec![Len::Auto;cases.len()+1]);
+    let label = |t: &str| El::text(t, hud::font(hud::UI_FAMILY,14.0,600), Paint::Solid(Color::argb(255,50,57,75)))
+        .va(Align::Center).m(Th::new(12.0,6.0,12.0,6.0));
+    grid.push(label("Codex 示例").at(0,0));
+    for (col,(style,title)) in styles.iter().enumerate() {
+        grid.push(label(title).ha(Align::Center).at(0,col as u16+1));
+        let mut doc = config::defaults();
+        doc["mainBubble"]["lead"] = json!("none");
+        doc["mainBubble"]["quotaStyle"] = json!(style);
+        doc["fields"]["activeTasks"] = json!(false);
+        doc["layout"] = json!("inline");
+        let s = Settings::from(&doc);
+        let ctx = hud::Ctx { s:&s, loc:&catalog.zh, sloc:&catalog.zh, zh:&catalog.zh, en:&catalog.en, now, image_available:false };
+        for (row,(name,payload)) in cases.iter().enumerate() {
+            let row = row as u16+1;
+            if col == 0 { grid.push(label(name).at(row,0)); }
+            let mut view = View { tasks:vec![synthetic(1,now)], overall_status:"active", display:Some(Snapshot::default()), ..Default::default() };
+            view.account.codex = Allowance::parse(payload,now);
+            let model = MainModel { view:&view, detached:&HashSet::new(), list_visible:false,
+                quiet:false, overall:"active",show_grip:false,spread:(0.0,0.0) };
+            let cell = hud::build_main(&ctx,&model,&mut ActionMap::new()).m(Th::new(12.0,7.0,12.0,7.0));
+            grid.push(cell.ha(Align::Center).va(Align::Center).at(row,col as u16+1));
+        }
+    }
+    let mut root = El::border(Paint::Solid(Color::argb(255,232,237,244)),Paint::None,0.0,18.0)
+        .p(Th::all(18.0)).child(grid);
+    let size=layout_root(&mut root,(2000.0,f32::INFINITY),&LayoutCtx{gfx,scale:1.0});
+    render_tree_png_at(gfx,&root,((size.0*1.5).ceil() as u32,(size.1*1.5).ceil() as u32),
+        1.5,&|_,_,_|{},path)
 }
 
 pub(super) fn synthetic(i: u32, now: i64) -> TaskView {
@@ -282,6 +339,69 @@ pub(super) fn synthetic(i: u32, now: i64) -> TaskView {
         exit_until: time::MIN,
         exit_revision: 0,
     }
+}
+
+pub fn render_png(gfx: &Gfx, mut root: El, path: &Path) -> windows::core::Result<()> {
+    let ctx = LayoutCtx { gfx, scale: 1.0 };
+    let size = layout_root(&mut root, (1600.0, f32::INFINITY), &ctx);
+    let (w, h) = ((size.0 + 48.0).ceil() as u32, (size.1 + 48.0).ceil() as u32);
+    let custom = |_: &mut Painter, _: u32, _: Rect| {};
+    render_tree_png(gfx, &root, (w, h), &custom, path)
+}
+
+/// Draws an already laid-out tree into a `w`×`h` PNG at 96 DPI.
+pub fn render_tree_png(gfx: &Gfx, root: &El, size: (u32, u32), custom: &dyn Fn(&mut Painter, u32, Rect), path: &Path) -> windows::core::Result<()> {
+    render_tree_png_at(gfx, root, size, 1.0, custom, path)
+}
+
+/// Like `render_tree_png`, with DIPs drawn at `scale` (the bitmap is `w`×`h` pixels).
+fn render_tree_png_at(gfx: &Gfx, root: &El, (w, h): (u32, u32), scale: f32, custom: &dyn Fn(&mut Painter, u32, Rect), path: &Path) -> windows::core::Result<()> {
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let bitmap = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0 * scale,
+            dpiY: 96.0 * scale,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let target = gfx.d2d.CreateWicBitmapRenderTarget(&bitmap, &props)?;
+        target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        target.SetTextRenderingParams(&gfx.rendering_params);
+        let mut painter = Painter::new(target.clone());
+        // CODEX_MONITOR_HUD_PREVIEW_GLOW="row.surface:synthetic-2" shows that
+        // element's glow at its peak (checks the effect's look in stills).
+        let glow_key = std::env::var("CODEX_MONITOR_HUD_PREVIEW_GLOW").ok().map(|k| hud::fx_key(&k));
+        let fx = |k: u64| {
+            (Some(k) == glow_key).then(|| {
+                let mut fx = crate::ui::layout::Fx::identity();
+                fx.glow = Some((crate::ui::color::color_or("#FF34C759", "#FF34C759"), 28.0, 0.86));
+                fx
+            })
+        };
+        let state = DrawState { hovered: 0, pressed: 0, fx: &fx, custom };
+        target.BeginDraw();
+        target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+        painter.draw(root, gfx, &state);
+        target.EndDraw(None, None)?;
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromFilename(&HSTRING::from(path), windows::Win32::Foundation::GENERIC_WRITE.0)?;
+        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
+        let frame = frame.unwrap();
+        frame.Initialize(None)?;
+        frame.SetSize(w, h)?;
+        let mut format = GUID_WICPixelFormat32bppPBGRA;
+        frame.SetPixelFormat(&mut format)?;
+        frame.WriteSource(&bitmap.cast::<IWICBitmapSource>()?, std::ptr::null())?;
+        frame.Commit()?;
+        encoder.Commit()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -469,67 +589,4 @@ mod tests {
         list.children[1] = slot("tiny");
         assert!(layout_root(&mut list, (1000.0, 1000.0), &lc).0 < old / 2.0);
     }
-}
-
-pub fn render_png(gfx: &Gfx, mut root: El, path: &Path) -> windows::core::Result<()> {
-    let ctx = LayoutCtx { gfx, scale: 1.0 };
-    let size = layout_root(&mut root, (1600.0, f32::INFINITY), &ctx);
-    let (w, h) = ((size.0 + 48.0).ceil() as u32, (size.1 + 48.0).ceil() as u32);
-    let custom = |_: &mut Painter, _: u32, _: Rect| {};
-    render_tree_png(gfx, &root, (w, h), &custom, path)
-}
-
-/// Draws an already laid-out tree into a `w`×`h` PNG at 96 DPI.
-pub fn render_tree_png(gfx: &Gfx, root: &El, size: (u32, u32), custom: &dyn Fn(&mut Painter, u32, Rect), path: &Path) -> windows::core::Result<()> {
-    render_tree_png_at(gfx, root, size, 1.0, custom, path)
-}
-
-/// Like `render_tree_png`, with DIPs drawn at `scale` (the bitmap is `w`×`h` pixels).
-fn render_tree_png_at(gfx: &Gfx, root: &El, (w, h): (u32, u32), scale: f32, custom: &dyn Fn(&mut Painter, u32, Rect), path: &Path) -> windows::core::Result<()> {
-    unsafe {
-        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let bitmap = wic.CreateBitmap(w, h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-            dpiX: 96.0 * scale,
-            dpiY: 96.0 * scale,
-            usage: D2D1_RENDER_TARGET_USAGE_NONE,
-            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-        };
-        let target = gfx.d2d.CreateWicBitmapRenderTarget(&bitmap, &props)?;
-        target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-        target.SetTextRenderingParams(&gfx.rendering_params);
-        let mut painter = Painter::new(target.clone());
-        // CODEX_MONITOR_HUD_PREVIEW_GLOW="row.surface:synthetic-2" shows that
-        // element's glow at its peak (checks the effect's look in stills).
-        let glow_key = std::env::var("CODEX_MONITOR_HUD_PREVIEW_GLOW").ok().map(|k| hud::fx_key(&k));
-        let fx = |k: u64| {
-            (Some(k) == glow_key).then(|| {
-                let mut fx = crate::ui::layout::Fx::identity();
-                fx.glow = Some((crate::ui::color::color_or("#FF34C759", "#FF34C759"), 28.0, 0.86));
-                fx
-            })
-        };
-        let state = DrawState { hovered: 0, pressed: 0, fx: &fx, custom };
-        target.BeginDraw();
-        target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-        painter.draw(root, gfx, &state);
-        target.EndDraw(None, None)?;
-        let stream = wic.CreateStream()?;
-        stream.InitializeFromFilename(&HSTRING::from(path), windows::Win32::Foundation::GENERIC_WRITE.0)?;
-        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-        let mut frame = None;
-        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-        let frame = frame.unwrap();
-        frame.Initialize(None)?;
-        frame.SetSize(w, h)?;
-        let mut format = GUID_WICPixelFormat32bppPBGRA;
-        frame.SetPixelFormat(&mut format)?;
-        frame.WriteSource(&bitmap.cast::<IWICBitmapSource>()?, std::ptr::null())?;
-        frame.Commit()?;
-        encoder.Commit()?;
-    }
-    Ok(())
 }

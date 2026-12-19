@@ -106,7 +106,7 @@ pub struct App {
     tooltip: Tooltip,
     tray: Tray,
     detached: HashSet<String>,
-    seen: HashSet<String>,
+    merged: HashSet<String>,
     synchronized: bool,
     list_override: Option<bool>,
     quiet: bool,
@@ -191,7 +191,7 @@ pub fn run(args: &[String]) -> i32 {
         tooltip: Tooltip { surface: tooltip_surface, text: String::new(), pending: None },
         tray,
         detached: HashSet::new(),
-        seen: HashSet::new(),
+        merged: HashSet::new(),
         synchronized: false,
         list_override: None,
         quiet: false,
@@ -242,10 +242,10 @@ pub fn run(args: &[String]) -> i32 {
 
 fn with_app(f: impl FnOnce(&mut App)) {
     APP.with(|a| {
-        if let Ok(mut guard) = a.try_borrow_mut() {
-            if let Some(app) = guard.as_mut() {
-                f(app);
-            }
+        if let Ok(mut guard) = a.try_borrow_mut()
+            && let Some(app) = guard.as_mut()
+        {
+            f(app);
         }
     });
     run_deferred();
@@ -309,7 +309,7 @@ pub fn with_app_pub(f: impl FnOnce(&mut App)) {
 fn register_classes() {
     unsafe {
         let instance = GetModuleHandleW(None).unwrap();
-        let icon = LoadIconW(Some(instance.into()), PCWSTR(1 as *const u16)).unwrap_or_default();
+        let icon = LoadIconW(Some(instance.into()), PCWSTR(std::ptr::without_provenance(1))).unwrap_or_default();
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
         let main_class = control::main_class();
         for class in [PCWSTR(main_class.as_ptr()), SURFACE_CLASS] {
@@ -399,10 +399,10 @@ impl App {
         if let Some((key, _)) = self.bubbles.iter().find(|(_, b)| b.surface.hwnd == hwnd) {
             return Some((Which::Bubble, Some(key.clone())));
         }
-        if let Some((key, _, s)) = &self.notice {
-            if s.hwnd == hwnd {
-                return Some((Which::Notice, Some(key.clone())));
-            }
+        if let Some((key, _, s)) = &self.notice
+            && s.hwnd == hwnd
+        {
+            return Some((Which::Notice, Some(key.clone())));
         }
         if self.tooltip.surface.hwnd == hwnd {
             return Some((Which::Tooltip, None));
@@ -417,19 +417,19 @@ impl App {
         if let Some(b) = self.bubbles.values_mut().find(|b| b.surface.hwnd == hwnd) {
             return Some(&mut b.surface);
         }
-        if let Some((_, _, s)) = self.notice.as_mut() {
-            if s.hwnd == hwnd {
-                return Some(s);
-            }
+        if let Some((_, _, s)) = self.notice.as_mut()
+            && s.hwnd == hwnd
+        {
+            return Some(s);
         }
         None
     }
 
     fn handle(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-        if let Some(settings) = self.settings_window.as_mut() {
-            if settings.owns(hwnd) {
-                return super::settings::handle(self, hwnd, msg, wp, lp);
-            }
+        if let Some(settings) = self.settings_window.as_mut()
+            && settings.owns(hwnd)
+        {
+            return super::settings::handle(self, hwnd, msg, wp, lp);
         }
         if msg == self.taskbar_created && self.taskbar_created != 0 {
             let tip = self.tray_tip();
@@ -558,18 +558,18 @@ impl App {
         if view.revision == self.view.revision && Arc::ptr_eq(&view, &self.view) {
             return;
         }
-        let account_changed = self.view.account != view.account;
+        let account_changed = self.view.account != view.account || self.view.paused != view.paused;
         self.view = view;
         self.synchronize_bubbles();
         self.process_attention();
         self.render();
         // Account queries finish asynchronously; refresh an open settings page
         // even when no task (or HUD bubble) is visible.
-        if account_changed {
-            if let Some(mut settings) = self.settings_window.take() {
-                settings.render(self);
-                self.settings_window = Some(settings);
-            }
+        if account_changed
+            && let Some(mut settings) = self.settings_window.take()
+        {
+            settings.render(self);
+            self.settings_window = Some(settings);
         }
     }
 
@@ -651,10 +651,10 @@ impl App {
             return;
         }
         for surface in std::iter::once(&mut self.main).chain(self.bubbles.values_mut().map(|b| &mut b.surface)) {
-            if !surface.painter.images.contains_key(&path) {
-                if let Some(bitmap) = super::image::load(&surface.painter.target, &path) {
-                    surface.painter.images.insert(path.clone(), bitmap);
-                }
+            if !surface.painter.images.contains_key(&path)
+                && let Some(bitmap) = super::image::load(&surface.painter.target, &path)
+            {
+                surface.painter.images.insert(path.clone(), bitmap);
             }
         }
     }
@@ -741,11 +741,10 @@ impl App {
             self.main.render(gfx, &state);
         } else if let Some(b) = self.bubbles.values_mut().find(|b| b.surface.hwnd == hwnd) {
             b.surface.render(gfx, &state);
-        } else if let Some((_, _, s)) = self.notice.as_mut() {
-            if s.hwnd == hwnd {
+        } else if let Some((_, _, s)) = self.notice.as_mut()
+            && s.hwnd == hwnd {
                 s.render(gfx, &state);
             }
-        }
     }
 
     fn rerender_window(&mut self, hwnd: HWND) {
@@ -757,37 +756,18 @@ impl App {
     fn synchronize_bubbles(&mut self) {
         let s = self.settings.clone();
         let visible: HashSet<String> = self.view.tasks.iter().map(|t| t.key.clone()).collect();
-        self.seen.retain(|k| visible.contains(k));
+        self.merged.retain(|k| visible.contains(k));
         self.detached.retain(|k| visible.contains(k));
-        let mut by_recency: Vec<&TaskView> = self.view.tasks.iter().collect();
-        by_recency.sort_by(|a, b| b.last_write_at.cmp(&a.last_write_at));
-        if s.display_mode == "split" && !self.synchronized {
-            for t in by_recency.iter().take(s.max_split_bubbles) {
-                self.detached.insert(t.key.clone());
-            }
-        } else if s.display_mode == "split" && s.auto_split_new_tasks {
-            for t in &by_recency {
-                if self.detached.len() >= s.max_split_bubbles {
-                    break;
-                }
-                if !self.seen.contains(&t.key) {
-                    self.detached.insert(t.key.clone());
-                }
-            }
-        }
-        self.synchronized = true;
-        for t in &self.view.tasks {
-            self.seen.insert(t.key.clone());
-        }
-        let allowed: HashSet<String> = self
-            .view
-            .tasks
-            .iter()
-            .filter(|t| self.detached.contains(&t.key))
-            .take(s.max_split_bubbles)
-            .map(|t| t.key.clone())
-            .collect();
-        self.detached.retain(|key| allowed.contains(key));
+        let mut recent: Vec<&TaskView> = self.view.tasks.iter().collect();
+        recent.sort_by_key(|t| std::cmp::Reverse(t.last_write_at));
+        let fill = s.display_mode == "split" && (!self.synchronized || s.auto_split_new_tasks);
+        // Keep existing bubbles first. Fill freed slots by recency, except
+        // for tasks the user explicitly merged back into the main HUD.
+        let allowed: HashSet<_> = recent.iter().filter(|t| self.detached.contains(&t.key))
+            .chain(recent.iter().filter(|t| fill && !self.detached.contains(&t.key) && !self.merged.contains(&t.key)))
+            .take(s.max_split_bubbles).map(|t| t.key.clone()).collect();
+        self.synchronized |= self.view.initial_scan_complete;
+        self.detached.clone_from(&allowed);
         self.bubbles.retain(|key, _| allowed.contains(key));
         for key in allowed {
             if self.bubbles.contains_key(&key) {
@@ -902,8 +882,10 @@ impl App {
             if self.detached.len() >= self.settings.max_split_bubbles {
                 return;
             }
+            self.merged.remove(key);
             self.detached.insert(key.to_string());
         } else {
+            self.merged.insert(key.to_string());
             self.detached.remove(key);
             self.bubbles.remove(key);
         }
@@ -914,19 +896,18 @@ impl App {
     fn merge_all(&mut self) {
         self.bubbles.clear();
         self.detached.clear();
+        self.merged.clear();
         self.list_override = None;
     }
 
     fn split_all(&mut self) {
+        self.merged.clear();
         let mut tasks: Vec<&TaskView> = self.view.tasks.iter().collect();
-        tasks.sort_by(|a, b| b.last_write_at.cmp(&a.last_write_at));
+        tasks.sort_by_key(|t| std::cmp::Reverse(t.last_write_at));
         for t in tasks.into_iter().take(self.settings.max_split_bubbles) {
             self.detached.insert(t.key.clone());
         }
-        self.synchronized = true;
-        for t in &self.view.tasks {
-            self.seen.insert(t.key.clone());
-        }
+        self.synchronized = self.view.initial_scan_complete;
     }
 
     // ------------------------------------------------------------- notice card
@@ -1018,30 +999,29 @@ impl App {
             }
         }
         // Summary surface: only the newest reminder, only in summary mode.
-        if !list {
-            if let Some(t) = tasks.iter().filter(|t| t.attention_until > now).max_by_key(|t| t.attention_revision) {
-                if t.attention_revision > self.summary_attention {
-                    self.summary_attention = t.attention_revision;
-                    for key in ["main.shell", "main.dot", "main.context"] {
-                        self.anims.remove(&hud::fx_key(key));
+        if !list
+            && let Some(t) = tasks.iter().filter(|t| t.attention_until > now).max_by_key(|t| t.attention_revision)
+            && t.attention_revision > self.summary_attention
+        {
+            self.summary_attention = t.attention_revision;
+            for key in ["main.shell", "main.dot", "main.context"] {
+                self.anims.remove(&hud::fx_key(key));
+            }
+            let until = t.attention_until as f64;
+            match t.attention_reason {
+                "agent" => {
+                    let recipe = t.notice.as_ref().and_then(|n| n.recipe.clone());
+                    self.anims.insert(hud::fx_key("main.shell"), anim::agent(&s, recipe.as_ref(), nowf, until));
+                }
+                "context" => {
+                    self.anims.insert(hud::fx_key("main.shell"), anim::context(&s, t.context_level, nowf, until));
+                }
+                _ => {
+                    if s.show_status_dot && let Some(a) = anim::dot(&s, &s.status_color(self.view.overall_status), nowf, until) {
+                        self.anims.insert(hud::fx_key("main.dot"), a);
                     }
-                    let until = t.attention_until as f64;
-                    match t.attention_reason {
-                        "agent" => {
-                            let recipe = t.notice.as_ref().and_then(|n| n.recipe.clone());
-                            self.anims.insert(hud::fx_key("main.shell"), anim::agent(&s, recipe.as_ref(), nowf, until));
-                        }
-                        "context" => {
-                            self.anims.insert(hud::fx_key("main.shell"), anim::context(&s, t.context_level, nowf, until));
-                        }
-                        _ => {
-                            if s.show_status_dot && let Some(a) = anim::dot(&s, &s.status_color(self.view.overall_status), nowf, until) {
-                                self.anims.insert(hud::fx_key("main.dot"), a);
-                            }
-                            if let Some(a) = anim::surface(&s, &s.attention.summary_mode, nowf, until) {
-                                self.anims.insert(hud::fx_key("main.shell"), a);
-                            }
-                        }
+                    if let Some(a) = anim::surface(&s, &s.attention.summary_mode, nowf, until) {
+                        self.anims.insert(hud::fx_key("main.shell"), a);
                     }
                 }
             }
@@ -1073,10 +1053,10 @@ impl App {
                     let mode = s.attention.bubble_mode.clone();
                     self.start_target_attention(&s, t, "bubble", &mode, nowf, until);
                 }
-                if let Some(bubble) = self.bubbles.get_mut(&t.key) {
-                    if t.exit_revision > bubble.exit_rev {
-                        bubble.exit_rev = t.exit_revision;
-                    }
+                if let Some(bubble) = self.bubbles.get_mut(&t.key)
+                    && t.exit_revision > bubble.exit_rev
+                {
+                    bubble.exit_rev = t.exit_revision;
                 }
             }
         }
@@ -1157,10 +1137,10 @@ impl App {
                     windows.push(b.surface.hwnd);
                 }
             }
-            if let Some((_, _, s)) = &self.notice {
-                if s.root.as_ref().is_some_and(|r| layout::find_fx(r, key).is_some()) {
-                    windows.push(s.hwnd);
-                }
+            if let Some((_, _, s)) = &self.notice
+                && s.root.as_ref().is_some_and(|r| layout::find_fx(r, key).is_some())
+            {
+                windows.push(s.hwnd);
             }
         }
         windows.sort_by_key(|h| h.0 as isize);
@@ -1197,8 +1177,6 @@ impl App {
         if collapse != self.quiet {
             self.quiet = collapse;
         }
-        let hold = self.quiet && task_layout;
-        self.engine.send(Command::HoldExits(hold));
         let include = s.idle_enabled && s.idle_include_bubbles;
         let decisions: Vec<(String, bool)> = self
             .bubbles
@@ -1224,9 +1202,6 @@ impl App {
             self.render();
         }
         self.check_external_config();
-        if let Some(pending) = self.tooltip.pending.as_ref() {
-            let _ = pending;
-        }
     }
 
     fn check_external_config(&mut self) {
@@ -1251,8 +1226,13 @@ impl App {
             return;
         }
         let hosts = control::live_hosts(&self.paths);
-        let harness_active = self.view.tasks.iter().any(|t| t.source == crate::engine::Source::Dsh);
-        if hosts == 0 && !harness_active {
+        // Closing the last host should not interrupt work in another client.
+        let busy = self.view.tasks.iter().any(|t| {
+            matches!(t.status, "active" | "listening" | "waiting" | "paused")
+                || t.attention_until > now || t.notice.is_some()
+        });
+        if hosts == 0 && !busy && self.view.initial_scan_complete
+            && !self.settings_window.as_ref().is_some_and(|s| s.surface.visible) {
             self.exit(false);
         }
     }
@@ -1287,55 +1267,55 @@ impl App {
             self.main_hover = true;
             self.render_main();
         }
-        if let Some(drag) = &mut self.drag {
-            if drag.window == hwnd {
-                let screen = cursor();
-                match &mut drag.kind {
-                    DragKind::Move { offset, moved } => {
-                        *moved = true;
-                        let (ox, oy) = *offset;
-                        let main = hwnd == self.main.hwnd;
-                        if let Some(surface) = self.surface_mut(hwnd) {
-                            let (w, h) = surface.px_size();
-                            let monitor = monitor_for_point(screen);
-                            let inset = ((if main { hud::MAIN_INSET } else { hud::BUBBLE_INSET }) * surface.scale).round() as i32;
-                            surface.pos = clamp_custom(screen.x - ox, screen.y - oy, if main { monitor.bounds } else { monitor.work }, w, h, inset);
-                            surface.present();
-                        }
-                        if main {
-                            self.position_bubbles();
-                            for b in self.bubbles.values_mut() {
-                                b.surface.present();
-                            }
-                        }
+        if let Some(drag) = &mut self.drag
+            && drag.window == hwnd
+        {
+            let screen = cursor();
+            match &mut drag.kind {
+                DragKind::Move { offset, moved } => {
+                    *moved = true;
+                    let (ox, oy) = *offset;
+                    let main = hwnd == self.main.hwnd;
+                    if let Some(surface) = self.surface_mut(hwnd) {
+                        let (w, h) = surface.px_size();
+                        let monitor = monitor_for_point(screen);
+                        let inset = ((if main { hud::MAIN_INSET } else { hud::BUBBLE_INSET }) * surface.scale).round() as i32;
+                        surface.pos = clamp_custom(screen.x - ox, screen.y - oy, if main { monitor.bounds } else { monitor.work }, w, h, inset);
+                        surface.present();
                     }
-                    DragKind::MainResize { start, size, lo, hi } => {
-                        // The pointer only opens up spacing, between the tight
-                        // and the fully spread bubble; it never reflows.
-                        let dpi = self.main.dpi();
-                        let w = size.0 + (screen.x - start.0) as f32 / dpi;
-                        let h = size.1 + (screen.y - start.1) as f32 / dpi;
-                        let along = |v: f32, lo: f32, hi: f32| if hi - lo > 0.5 { ((v - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
-                        let spread = ((along(w, lo.0, hi.0) * 50.0).round() / 50.0, (along(h, lo.1, hi.1) * 50.0).round() / 50.0);
-                        if self.main_spread_live != Some(spread) {
-                            self.main_spread_live = Some(spread);
-                            self.render_main();
+                    if main {
+                        self.position_bubbles();
+                        for b in self.bubbles.values_mut() {
+                            b.surface.present();
                         }
-                    }
-                    DragKind::Resize { start, size } => {
-                        let (sx, sy) = *start;
-                        let (w0, h0) = *size;
-                        if let Some(b) = self.bubbles.values_mut().find(|b| b.surface.hwnd == hwnd) {
-                            let scale = b.surface.scale;
-                            let w = (w0 + (screen.x - sx) as f32 / scale).clamp(220.0, 960.0);
-                            let h = (h0 + (screen.y - sy) as f32 / scale).clamp(54.0, 360.0);
-                            b.manual_size = Some((w, h));
-                        }
-                        self.render_bubbles();
                     }
                 }
-                return;
+                DragKind::MainResize { start, size, lo, hi } => {
+                    // The pointer only opens up spacing, between the tight
+                    // and the fully spread bubble; it never reflows.
+                    let dpi = self.main.dpi();
+                    let w = size.0 + (screen.x - start.0) as f32 / dpi;
+                    let h = size.1 + (screen.y - start.1) as f32 / dpi;
+                    let along = |v: f32, lo: f32, hi: f32| if hi - lo > 0.5 { ((v - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.0 };
+                    let spread = ((along(w, lo.0, hi.0) * 50.0).round() / 50.0, (along(h, lo.1, hi.1) * 50.0).round() / 50.0);
+                    if self.main_spread_live != Some(spread) {
+                        self.main_spread_live = Some(spread);
+                        self.render_main();
+                    }
+                }
+                DragKind::Resize { start, size } => {
+                    let (sx, sy) = *start;
+                    let (w0, h0) = *size;
+                    if let Some(b) = self.bubbles.values_mut().find(|b| b.surface.hwnd == hwnd) {
+                        let scale = b.surface.scale;
+                        let w = (w0 + (screen.x - sx) as f32 / scale).clamp(220.0, 960.0);
+                        let h = (h0 + (screen.y - sy) as f32 / scale).clamp(54.0, 360.0);
+                        b.manual_size = Some((w, h));
+                    }
+                    self.render_bubbles();
+                }
             }
+            return;
         }
         unsafe {
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
@@ -1520,12 +1500,12 @@ impl App {
             }
             return;
         }
-        if let Some((Which::Notice, Some(key))) = self.which(hwnd) {
-            if id == hud::ID_NOTICE_CLOSE {
-                self.engine.send(Command::DismissNotice(key));
-                self.notice = None;
-                self.anims.remove(&hud::fx_key("notice.card"));
-            }
+        if let Some((Which::Notice, Some(key))) = self.which(hwnd)
+            && id == hud::ID_NOTICE_CLOSE
+        {
+            self.engine.send(Command::DismissNotice(key));
+            self.notice = None;
+            self.anims.remove(&hud::fx_key("notice.card"));
         }
     }
 
@@ -1550,10 +1530,10 @@ impl App {
             }
             return;
         }
-        if let Some((Which::Bubble, Some(key))) = self.which(hwnd) {
-            if !self.is_button(hwnd, id) && id != hud::ID_BUBBLE_RESIZE {
-                self.open_task(&key);
-            }
+        if let Some((Which::Bubble, Some(key))) = self.which(hwnd)
+            && !self.is_button(hwnd, id) && id != hud::ID_BUBBLE_RESIZE
+        {
+            self.open_task(&key);
         }
     }
 
@@ -1708,15 +1688,18 @@ impl App {
                 self.paused = !self.paused;
                 self.engine.send(Command::Pause(self.paused));
             }
-            "passthrough-off" => {
-                if self.settings.mouse_passthrough {
+            "passthrough-off"
+                if self.settings.mouse_passthrough => {
                     self.set_passthrough(false);
                 }
-            }
             "reload-settings" => self.reload_settings(),
             "exit" => self.exit(false),
             _ => {}
         }
+    }
+
+    pub(super) fn hud_work_area(&self) -> RECT {
+        monitor_for_window(self.main.hwnd).work
     }
 
     pub fn open_settings(&mut self) {
@@ -1734,16 +1717,32 @@ impl App {
     }
 
     /// Persists the settings document and applies it everywhere.
-    pub fn save_settings(&mut self) {
+    pub fn save_settings(&mut self) -> bool {
         config::normalize(&mut self.document, &self.catalog.languages());
-        let _ = config::save(&self.paths, &self.document);
-        self.last_config_stamp = fsx::stamp(&self.paths.config_path);
+        let saved = config::save(&self.paths, &self.document).is_ok();
+        if saved {
+            self.last_config_stamp = fsx::stamp(&self.paths.config_path);
+        } else {
+            crate::util::log::write("settings: could not save changes");
+        }
         self.apply_document();
+        saved
+    }
+
+    pub(super) fn clear_theme_images(&mut self) {
+        self.images.clear();
+        self.main.painter.images.clear();
+        for b in self.bubbles.values_mut() { b.surface.painter.images.clear(); }
     }
 
     pub fn apply_document(&mut self) {
         let previous_mode = self.settings.display_mode.clone();
-        self.settings = Settings::from(&self.document);
+        let next = Settings::from(&self.document);
+        if next == self.settings { return; }
+        if self.settings.theme.background_image != next.theme.background_image || self.settings.theme.surface != next.theme.surface {
+            self.clear_theme_images();
+        }
+        self.settings = next;
         if self.settings.display_mode != previous_mode {
             self.list_override = None;
         }
@@ -1753,7 +1752,6 @@ impl App {
         } else if previous_mode == "split" && self.settings.display_mode != "split" {
             self.merge_all();
         }
-        self.images.clear();
         self.synchronize_bubbles();
     }
 

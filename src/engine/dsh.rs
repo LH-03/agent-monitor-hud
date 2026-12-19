@@ -174,15 +174,16 @@ pub fn list(root: &Path, cutoff: i64) -> Vec<(PathBuf, fsx::FileStamp)> {
 }
 
 /// Sessions the user archived in the harness (`storages/workspace.json`).
-pub fn archived(root: &Path) -> HashSet<String> {
+pub fn archived(root: &Path) -> Option<HashSet<String>> {
     let path = root.join("storages").join("workspace.json");
-    let Ok(text) = fsx::read_text(&path) else { return HashSet::new() };
-    let Ok(doc) = json::parse_lenient(&text) else { return HashSet::new() };
-    doc.get("global")
+    if matches!(path.try_exists(), Ok(false)) { return Some(HashSet::new()); }
+    let text = fsx::read_text(&path).ok()?;
+    let doc = json::parse_lenient(&text).ok()?;
+    Some(doc.get("global")
         .and_then(|g| g.get("archivedSessionIds"))
         .and_then(Value::as_array)
         .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_string).collect())
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 #[cfg(test)]

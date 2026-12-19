@@ -91,6 +91,7 @@ pub fn status_key(status: &str) -> &'static str {
         "error" => "statusError",
         "completed" => "statusCompleted",
         "aborted" => "statusAborted",
+        "sleeping" => "statusSleeping",
         "waiting" => "statusWaiting",
         _ => "statusIdle",
     }

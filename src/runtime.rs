@@ -241,7 +241,7 @@ fn run(mut engine: Engine, catalog: Catalog, rx: Receiver<Command>, self_tx: Sen
                         official_next = now;
                         agy_next = now;
                     }
-                    engine.paused = paused;
+                    engine.set_paused(paused);
                     engine.revision += 1;
                 }
                 Command::DshKeyChanged => {

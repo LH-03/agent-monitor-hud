@@ -26,7 +26,7 @@ pub fn role_opacity(role: Role, s: &Settings, status: &str, attention: bool) -> 
     };
     if s.transparency_mode == "layered" { return level.powf(exponent); }
     let focused = attention || matches!(status, "active" | "completed" | "aborted" | "error" | "waiting");
-    let listening = status == "listening";
+    let listening = matches!(status, "listening" | "sleeping");
     level.powf(exponent * if focused { 1.0 } else if listening { 1.25 } else { 1.75 })
 }
 

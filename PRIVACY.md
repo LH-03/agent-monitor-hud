@@ -11,6 +11,8 @@ Only the bounded metadata needed to show what is running now:
   session titles and IDs. The HUD opens the local thread index read-only for discovery,
   archive status and parent/child links. If the log lacks a model name, the HUD can show
   the model from the index. This fallback never determines cost estimates.
+  For a scheduled sleep, the HUD matches the tool call ID to its completion and uses the
+  start time and requested duration to display a countdown. The call ID stays in memory.
   A file-change notification for `auth.json` invalidates old allowance data. The HUD never
   opens that file.
 - **DeepSeek Harness** (`~/.dsh`): its session projection cache (title, model, token usage,

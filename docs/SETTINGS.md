@@ -29,6 +29,14 @@ Always on top is maintained by the native window layer across showing, hiding, g
 
 Number format applies to token numbers, including the activity rhythm total. A blank pricing path selects the bundled catalog; a local catalog changes estimates, not subscriptions or account balances. Reset restores configuration and theme selection while retaining installed theme files, pricing files and saved API keys.
 
+### Scheduled sleep in Codex Persistent mode
+
+Each sleeping task shows its own countdown in the list and its detached bubble. The dot uses the listening color. TPS reads zero, and the task needs no confirmation. Sending a message in Codex can wake it early.
+
+With task status enabled, the summary distinguishes running and sleeping tasks. When the list is closed, the countdown shows the next wake-up. Hover over the time for the scheduled local times by task number. If a parent sleeps while a worker runs, the task remains active and its row shows both the worker activity and the parent timer. Worker tokens and speed stay separate from the parent's readings.
+
+When two or more tasks are all sleeping, the HUD temporarily folds them into one strip. Use the arrow to inspect the list or fold it again. The first wake-up or alert restores the previous layout and detached windows. Choosing a different layout takes precedence. This automatic fold never changes saved settings.
+
 ## Appearance
 
 Themes apply immediately, including imported themes. Font size, shell corners, opacity, foreground, accent and status colors preview live. A background color is the fallback for a theme that uses an image or gradient. Uniform opacity affects the whole HUD surface; layered opacity keeps text stronger than the shell; focus opacity responds to activity. Task-change fades and reminder effects are separate controls.

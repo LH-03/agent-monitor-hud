@@ -4,7 +4,7 @@
 
 use super::color::Color;
 use super::gfx::{FontKey, Gfx};
-use windows::Win32::Graphics::DirectWrite::{DWRITE_TEXT_METRICS, IDWriteTextLayout};
+use windows::Win32::Graphics::DirectWrite::{DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, IDWriteTextLayout};
 
 pub const INF: f32 = f32::INFINITY;
 
@@ -107,7 +107,7 @@ pub enum Kind {
     Stack { horizontal: bool },
     Wrap { horizontal: bool },
     Grid { cols: Vec<Len>, rows: Vec<Len> },
-    Text { text: String, font: FontKey, color: Paint, layout: Option<(IDWriteTextLayout, f32)> },
+    Text { text: String, font: FontKey, color: Paint, clock: Option<DWRITE_TEXT_RANGE>, layout: Option<(IDWriteTextLayout, f32)> },
     Ellipse { fill: Paint, stroke: Paint, thickness: f32 },
     Icon { data: String, stroke: Paint, fill: Paint, thickness: f32, fit: IconFit },
     /// A rounded meter: track with a fill up to `fraction` (0–1).
@@ -264,11 +264,29 @@ impl El {
         El::new(Kind::Grid { cols, rows })
     }
     pub fn text(text: impl Into<String>, font: FontKey, color: Paint) -> El {
-        let mut el = El::new(Kind::Text { text: text.into(), font, color, layout: None });
+        let mut el = El::new(Kind::Text { text: text.into(), font, color, clock: None, layout: None });
         el.ha = Align::Start;
         el.va = Align::Stretch;
         el
     }
+    /// Mark just the generated MM:SS or HH:MM:SS run, leaving the rest of
+    /// the label (including model names and metrics) in its original font.
+    pub fn clock(mut self, enabled: bool) -> El {
+        if enabled && let Kind::Text { text, clock, .. } = &mut self.kind {
+            let mut start = 0;
+            for token in text.split(' ') {
+                if matches!(token.len(), 5 | 8)
+                    && token.bytes().enumerate().all(|(i, b)| if i % 3 == 2 { b == b':' } else { b.is_ascii_digit() })
+                {
+                    *clock = Some(DWRITE_TEXT_RANGE { startPosition: start, length: token.len() as u32 });
+                    break;
+                }
+                start += token.encode_utf16().count() as u32 + 1;
+            }
+        }
+        self
+    }
+
     pub fn ellipse(fill: Paint, size: f32) -> El {
         let mut el = El::new(Kind::Ellipse { fill, stroke: Paint::None, thickness: 0.0 });
         el.width = Some(size);
@@ -538,9 +556,10 @@ fn measure_content(el: &mut El, avail: (f32, f32), ctx: &Ctx) -> (f32, f32) {
             let (widths, heights) = grid_tracks(&mut el.children, &cols, &rows, avail, ctx, true);
             (widths.iter().sum(), heights.iter().sum())
         }
-        Kind::Text { text, font, layout, .. } => {
+        Kind::Text { text, font, clock, layout, .. } => {
             let max_w = if avail.0.is_finite() { avail.0 } else { 100_000.0 };
             let Some(text_layout) = ctx.gfx.layout(text, font, max_w, 100_000.0, ctx.scale) else { return (0.0, 0.0) };
+            if let Some(range) = clock { ctx.gfx.align_clock(&text_layout, font, ctx.scale, *range); }
             let metrics = text_metrics(&text_layout);
             let w = metrics.widthIncludingTrailingWhitespace.min(max_w);
             let h = metrics.height;
@@ -814,12 +833,13 @@ pub fn arrange(el: &mut El, slot: Rect, ctx: &Ctx) {
                 arrange(child, slot, ctx);
             }
         }
-        Kind::Text { text, font, layout, .. } => {
+        Kind::Text { text, font, clock, layout, .. } => {
             // Re-layout at the arranged width so trimming/wrapping match.
             let needs = layout.as_ref().is_none_or(|(_, width)| (*width - rect.w).abs() > 0.01);
             if needs
                 && let Some(text_layout) = ctx.gfx.layout(text, font, rect.w.max(1.0), rect.h.max(1.0) * 4.0, ctx.scale)
             {
+                if let Some(range) = clock { ctx.gfx.align_clock(&text_layout, font, ctx.scale, *range); }
                 *layout = Some((text_layout, rect.w));
             }
         }

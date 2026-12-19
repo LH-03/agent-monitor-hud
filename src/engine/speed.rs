@@ -42,6 +42,9 @@ pub enum Event {
 pub fn codex_event(line: &[u8], session_id: &str) -> Option<Event> {
     let prefix = &line[..line.len().min(2048)];
     let has=|v: &[u8]|super::jsonl::contains(prefix,v);
+    if let Some((id, running, at)) = super::sleep::extension_timing(line) {
+        return Some(Event::Tool { id, running, at: Some(at) });
+    }
     let tool=has(b"\"response_item\"") && [b"\"function_call\"".as_slice(),b"\"function_call_output\"",b"\"custom_tool_call\"",b"\"custom_tool_call_output\"",b"\"local_shell_call\"",b"\"local_shell_call_output\""].iter().any(|v|has(v));
     let boundary=[b"\"task_started\"".as_slice(),b"\"task_complete\"",b"\"turn_aborted\""].iter().any(|v|has(v));
     if !(has(b"\"turn_context\"") || has(b"\"token_usage_record\"") || has(b"\"token_count\"") || tool || boundary) { return None; }
@@ -254,6 +257,24 @@ mod tests {
         let event=codex_event(br#"{"timestamp":"2026-10-27T01:00:05Z","type":"response_item","payload":{"type":"function_call","call_id":"call"}}"#, "").unwrap();
         assert!(matches!(event,Event::Tool{running:true,at:Some(_),..}));
     }
+    #[test]
+    fn sleep_completion_releases_tps_before_the_optional_output_record() {
+        let mut t = Tracker::default();
+        t.observe(Event::Boundary(Some(1000)));
+        t.observe(Event::Tool { id: "clock-1".into(), running: true, at: Some(2000) });
+        t.observe(native("before", 100, 2000, Some(100)));
+        let completed = serde_json::json!({
+            "timestamp":time::utc_iso(122_000), "type":"event_msg",
+            "payload":{"type":"item_completed","item":{"type":"Extension",
+                "kind":"clock.sleep","id":"clock-1","durationMs":120000}}
+        });
+        if let Some(e) = codex_event(&serde_json::to_vec(&completed).unwrap(), "") { t.observe(e); }
+        t.observe(native("after", 200, 124_000, Some(300)));
+        t.refresh(124_001);
+        assert_eq!(t.reading("active").value, Some(100.0));
+        assert_eq!(t.raw().samples, 2);
+    }
+
     #[test]
     fn codex_hidden_reasoning_does_not_shrink_response_time() {
         let mut t=Tracker::default();

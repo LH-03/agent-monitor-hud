@@ -581,6 +581,8 @@ impl Settings {
     }
 
     pub fn status_color(&self, status: &str) -> String {
+        // Scheduled waits inherit the theme's low-intensity listening light.
+        let status = if status == "sleeping" { "listening" } else { status };
         self.status_colors.get(status).cloned().unwrap_or_else(|| "#FF8E8E93".into())
     }
 

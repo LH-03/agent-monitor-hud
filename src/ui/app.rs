@@ -6,6 +6,7 @@ use super::gfx::Gfx;
 use super::hud::{self, ActionMap, MainModel};
 use super::layout::{self, Rect};
 use super::paint::DrawState;
+use super::sleep_group::SleepGroup;
 use super::surface::Surface;
 use super::tray::{self, MenuCommand, MenuState, Tray};
 use crate::config::{self, Settings};
@@ -110,6 +111,8 @@ pub struct App {
     synchronized: bool,
     list_override: Option<bool>,
     quiet: bool,
+    last_clock_paint: i64,
+    sleep_group: SleepGroup,
     anims: HashMap<u64, Anim>,
     list_attention: HashMap<String, u32>,
     list_exit: HashMap<String, u32>,
@@ -198,6 +201,8 @@ pub fn run(args: &[String]) -> i32 {
         synchronized: false,
         list_override: None,
         quiet: false,
+        last_clock_paint: 0,
+        sleep_group: SleepGroup::default(),
         anims: HashMap::new(),
         list_attention: HashMap::new(),
         list_exit: HashMap::new(),
@@ -573,6 +578,7 @@ impl App {
         }
         let account_changed = self.view.account != view.account || self.view.paused != view.paused;
         self.view = view;
+        self.update_sleep_group();
         self.synchronize_bubbles();
         self.process_attention();
         self.render();
@@ -594,8 +600,18 @@ impl App {
         self.system_motion && self.settings.animate_updates
     }
 
+    fn update_sleep_group(&mut self) -> bool {
+        let interacting = self.drag.is_some() || self.pressed.0.is_some();
+        if !self.sleep_group.update(&self.view, time::now_ms(), interacting) {
+            return false;
+        }
+        self.hide_tooltip();
+        true
+    }
+
     fn list_visible(&self) -> bool {
-        self.list_override.unwrap_or(self.settings.display_mode == "list") && !self.view.tasks.is_empty()
+        let usual = self.list_override.unwrap_or(self.settings.display_mode == "list");
+        self.sleep_group.list_visible(usual) && !self.view.tasks.is_empty()
     }
 
     fn image_available(&mut self) -> bool {
@@ -616,6 +632,7 @@ impl App {
             return;
         }
         self.update_quiet();
+        self.last_clock_paint = time::now_ms();
         self.render_main();
         self.render_bubbles();
         self.render_notice();
@@ -636,9 +653,11 @@ impl App {
         let image = self.image_available();
         let (loc, sloc) = self.ctx_parts();
         let ctx = hud::Ctx { s: &self.settings, loc: &loc, sloc: &sloc, zh: &self.catalog.zh, en: &self.catalog.en, now: time::now_ms(), image_available: image };
+        // A temporary inspection shows every task inline, exactly once.
+        let inline = HashSet::new();
         let model = MainModel {
             view: &self.view,
-            detached: &self.detached,
+            detached: if self.sleep_group.grouped() { &inline } else { &self.detached },
             list_visible: self.list_visible(),
             quiet: self.quiet,
             overall: self.view.overall_status,
@@ -653,7 +672,8 @@ impl App {
         self.main_actions = actions;
         let max_w = ((monitor.bounds.right - monitor.bounds.left) as f32 / dpi + inset * 2.0).max(480.0);
         self.load_image_resource();
-        self.main.set_root_quiet(&self.gfx, root, (max_w, f32::INFINITY), self.quiet, self.transitions_enabled());
+        let compact = self.quiet || self.sleep_group == SleepGroup::Folded;
+        self.main.set_root_quiet(&self.gfx, root, (max_w, f32::INFINITY), compact, self.transitions_enabled());
         self.apply_list_scroll();
         self.position_main();
         self.main.alpha = if self.settings.transparency_mode == "uniform" { (self.settings.opacity * 255.0).round().clamp(0.0, 255.0) as u8 } else { 255 };
@@ -688,7 +708,7 @@ impl App {
             el.children.iter_mut().find_map(find_scroll)
         }
         let Some(host) = find_scroll(root) else {
-            self.list_scroll = 0.0;
+            if !self.sleep_group.grouped() { self.list_scroll = 0.0; }
             return;
         };
         let viewport = host.rect;
@@ -805,6 +825,13 @@ impl App {
         if self.bubbles.is_empty() {
             return;
         }
+        if self.sleep_group.grouped() {
+            // Keep window handles, manual positions and dimensions intact.
+            for bubble in self.bubbles.values_mut().filter(|b| b.surface.visible) {
+                bubble.surface.hide();
+            }
+            return;
+        }
         let image = self.image_available();
         self.load_image_resource();
         let (loc, sloc) = self.ctx_parts();
@@ -901,8 +928,10 @@ impl App {
     }
 
     fn set_detached(&mut self, key: &str, detached: bool) {
+        self.sleep_group.use_manual_layout();
         if detached {
-            if self.detached.len() >= self.settings.max_split_bubbles {
+            if !self.detached.contains(key) && self.detached.len() >= self.settings.max_split_bubbles {
+                self.render();
                 return;
             }
             self.merged.remove(key);
@@ -1237,8 +1266,29 @@ impl App {
         let before = (self.quiet, self.bubbles.values().map(|b| b.collapsed).collect::<Vec<_>>());
         self.update_quiet();
         let after = (self.quiet, self.bubbles.values().map(|b| b.collapsed).collect::<Vec<_>>());
-        if before != after {
+        if self.update_sleep_group() || before != after {
             self.render();
+        } else if !self.hidden && !self.view.paused {
+            // Reuse the quiet-mode tick. Do not wake the data worker or
+            // republish the task registry just to change a displayed digit.
+            let now = time::now_ms();
+            let previous = std::mem::replace(&mut self.last_clock_paint, now);
+            let due = |t: &TaskView| t.sleep_until.is_some()
+                && hud::sleep_seconds(t, now) != hud::sleep_seconds(t, previous);
+            if self.sleep_group == SleepGroup::Folded {
+                // Only the first deadline is visible. A dozen hidden timers
+                // must not increase the refresh rate of the folded strip.
+                if self.view.tasks.iter().min_by_key(|t| t.sleep_until).is_some_and(due) {
+                    self.render_main();
+                }
+            } else if self.view.tasks.iter().any(due) {
+                if self.list_visible() || self.settings.field("activeTasks") || self.view.display.is_none() {
+                    self.render_main();
+                }
+                if !self.sleep_group.grouped() && self.view.tasks.iter().any(|t| due(t) && self.detached.contains(&t.key)) {
+                    self.render_bubbles();
+                }
+            }
         }
         self.check_external_config();
     }
@@ -1267,7 +1317,7 @@ impl App {
         let hosts = control::live_hosts(&self.paths);
         // Closing the last host should not interrupt work in another client.
         let busy = self.view.tasks.iter().any(|t| {
-            matches!(t.status, "active" | "listening" | "waiting" | "paused")
+            matches!(t.status, "active" | "listening" | "waiting" | "sleeping" | "paused")
                 || t.attention_until > now || t.notice.is_some()
         });
         if hosts == 0 && !busy && self.view.initial_scan_complete
@@ -1525,7 +1575,7 @@ impl App {
             if let Some((key, action)) = self.main_actions.get(&id).cloned() {
                 match action {
                     hud::ROW_ACTION => {
-                        let detached = self.detached.contains(&key);
+                        let detached = !self.sleep_group.grouped() && self.detached.contains(&key);
                         self.set_detached(&key, !detached);
                     }
                     hud::ROW_DISMISS => {
@@ -1655,6 +1705,10 @@ impl App {
     // --------------------------------------------------------------- commands
 
     fn toggle_list(&mut self) {
+        if self.sleep_group.toggle() {
+            self.render();
+            return;
+        }
         // The aggregate button shows or retracts the embedded list; it never
         // merges detached bubbles.
         if self.settings.display_mode == "summary" {
@@ -1669,6 +1723,7 @@ impl App {
         if !matches!(mode, "summary" | "list" | "split") {
             return;
         }
+        self.sleep_group.use_manual_layout();
         if mode == "summary" || (mode == "list" && self.settings.display_mode == "split") {
             self.merge_all();
         }
@@ -1799,6 +1854,7 @@ impl App {
         }
         self.settings = next;
         if self.settings.display_mode != previous_mode {
+            self.sleep_group.use_manual_layout();
             self.list_override = None;
         }
         self.engine.send(Command::Settings(Box::new(self.settings.clone())));

@@ -1,6 +1,6 @@
 {
     "name":  "codex-monitor-hud",
-    "version":  "4.7.0",
+    "version":  "4.7.1",
     "description":  "A native local real-time multi-task HUD for Codex, DeepSeek Harness and Google Antigravity on Windows.",
     "author":  {
                    "name":  "Agent Monitor HUD Contributors"

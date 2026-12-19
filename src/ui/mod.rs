@@ -9,6 +9,7 @@ pub mod morph;
 pub mod motion;
 mod finish;
 mod disclosure;
+mod sleep_group;
 pub mod paint;
 pub mod preview;
 pub mod settings;

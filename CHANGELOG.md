@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.7.1 - Codex Persistent mode sleep tracking
+
+- Show a countdown for each scheduled sleep. Detect early wake-ups and recover pending timers when the HUD restarts or monitoring resumes.
+- Show running and sleeping tasks separately. If a parent sleeps while a worker runs, keep the task active and show the parent's countdown.
+- When two or more tasks are all sleeping, fold them into one strip with the next wake-up. Inspect the list with the arrow. Restore the previous layout and detached windows on wake-up or an alert.
+- Keep countdown digits at a fixed width. Show zero TPS during sleep and resume speed tracking on the completion event even if the tool output arrives later.
+
 ## 4.7.0 - HUD motion and Codex model tracking
 
 - Expand or collapse the task list from its current position, even when you click again mid-transition. Keep task actions aligned with the rows on screen.

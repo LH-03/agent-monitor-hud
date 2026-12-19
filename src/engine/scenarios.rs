@@ -464,3 +464,169 @@ fn antigravity_rereads_corrected_tail_without_double_counting() {
     write("DELETE FROM steps WHERE idx=2");
     assert_eq!(read(&mut reader), Some(18));
 }
+
+fn clock_call(at: i64, id: &str, duration: i64) -> String {
+    format!(
+        "{}\n",
+        json!({"timestamp":time::utc_iso(at),"type":"response_item","payload":{
+            "type":"function_call","status":"completed","name":"sleep","namespace":"clock",
+            "arguments":json!({"duration_ms":duration}).to_string(),"call_id":id
+        }})
+    )
+}
+
+fn clock_output(at: i64, id: &str) -> String {
+    format!(
+        "{}\n",
+        json!({"timestamp":time::utc_iso(at),"type":"response_item",
+        "payload":{"type":"function_call_output","call_id":id,"output":"ignored"}})
+    )
+}
+
+#[test]
+fn persistent_sleep_survives_silence_and_wakes_on_the_matching_call() {
+    let (mut e, p, n) = isolated("clock");
+    let f = path(&p, 1);
+    fs::write(&f, header(n, 1, false) + &event(n, "task_started", 0) + &event(n, "token_count", 100)).unwrap();
+    e.full_scan(n);
+    e.advance(n);
+    let number = e.view(n).tasks[0].number;
+    let start = n + 1000;
+    append(&f, &clock_call(start, "sleep-1", 4 * 3_600_000));
+    append(&f, &native_line(start + 1, "00000000-0000-0000-0000-000000000001", "turn1", "gpt-6.3-astra"));
+    append(&f, &clock_output(start + 10, "unrelated"));
+    e.poll_hot(start + 20);
+    e.advance(start + 20);
+    let later = start + 3 * 3_600_000;
+    e.advance(later);
+    let v = e.view(later);
+    assert_eq!(v.overall_status, "sleeping");
+    assert_eq!(v.tasks.len(), 1);
+    assert_eq!(v.tasks[0].sleep_until, Some(start + 4 * 3_600_000));
+    assert_eq!(v.tasks[0].snapshot.as_ref().unwrap().average_tps, Some(0.0));
+    assert_ne!(v.tasks[0].attention_reason, "settled");
+    assert_eq!(e.registry_tasks(later)[0].status, "sleeping");
+    e.set_paused(true);
+    assert_eq!(e.view(later).tasks[0].status, "paused");
+    e.set_paused(false);
+    e.full_scan(later);
+    assert_eq!(e.view(later).tasks[0].status, "sleeping");
+    let mut restart = Engine::new(p.0.clone(), e.settings.clone());
+    restart.full_scan(later);
+    assert_eq!(restart.view(later).tasks[0].sleep_until, Some(start + 4 * 3_600_000));
+    let early = json!({"timestamp":time::utc_iso(later),"type":"event_msg","payload":{
+        "type":"item_completed","item":{"type":"Extension","kind":"clock.sleep","id":"sleep-1","durationMs":14400000}
+    }});
+    append(&f, &format!("{early}\n"));
+    e.poll_hot(later + 10);
+    e.advance(later + 10);
+    let v = e.view(later + 10);
+    assert_eq!(v.tasks[0].number, number);
+    assert_eq!(v.tasks[0].status, "active");
+    assert_eq!(v.tasks[0].sleep_until, None);
+    assert_eq!(v.tasks[0].snapshot.as_ref().unwrap().task_total, 100);
+    assert!(codex::hydrate(&f, later + 10, "").unwrap().sleep.is_none());
+    append(&f, &clock_call(later + 100, "next", 90000));
+    append(&f, &clock_output(later + 120, "sleep-1"));
+    restart.poll_hot(later + 150);
+    assert_eq!(restart.view(later + 150).tasks[0].sleep_until, Some(later + 90100));
+    append(&f, &clock_output(later + 200, "next"));
+    restart.poll_hot(later + 300);
+    assert_eq!(restart.view(later + 300).tasks[0].status, "active");
+    assert!(!sleep::pending(&f, later + 300));
+    let restored = codex::hydrate(&f, later + 300, "").unwrap();
+    assert_eq!(restored.last_activity_at, Some(later + 200));
+}
+
+#[test]
+fn sleep_stops_on_turn_boundaries_and_does_not_mask_running_tasks() {
+    for end in ["turn_aborted", "task_complete", "task_started", "user_message"] {
+        let (mut e, p, n) = isolated(end);
+        let f = path(&p, 1);
+        fs::write(&f, header(n, 1, false) + &event(n, "task_started", 0) + &clock_call(n, "a", 752000)).unwrap();
+        fs::write(path(&p, 2), header(n, 2, false) + &event(n, "task_started", 0)).unwrap();
+        e.full_scan(n);
+        assert_eq!(e.view(n).overall_status, "active");
+        assert_eq!(e.view(n).tasks.iter().filter(|t| t.status == "sleeping").count(), 1);
+        append(&f, &event(n + 20, end, 0));
+        e.poll_hot(n + 30);
+        assert!(e.tasks[&path_key(&f)].sleep.is_none());
+        assert!(!sleep::pending(&f, n + 30));
+        assert!(codex::hydrate(&f, n + 30, "").unwrap().sleep.is_none());
+    }
+}
+
+#[test]
+fn sleep_deadline_is_bounded_and_never_guessed_from_silence() {
+    let (mut e, p, n) = isolated("clock-bounds");
+    let f = path(&p, 1);
+    let prefix = header(n, 1, false) + &event(n, "task_started", 0);
+    let mut body = prefix + &clock_call(n, "ordinary", 10000).replace("\"clock\"", "\"toolbox\"");
+    for value in [-1, 0, 43_200_001, i64::MAX] {
+        body.push_str(&clock_call(n, "bad", value));
+    }
+    fs::write(&f, body).unwrap();
+    e.full_scan(n);
+    assert!(!sleep::pending(&f, n));
+    assert_eq!(e.view(n + 300_000).tasks[0].status, "idle");
+    let call = clock_call(n + 310_000, "clock", 8000);
+    append(&f, &call[..call.len() - 1]);
+    e.poll_hot(n + 310_000);
+    assert_ne!(e.view(n + 310_000).tasks[0].status, "sleeping");
+    append(&f, "\n");
+    e.poll_hot(n + 310_010);
+    assert_eq!(e.view(n + 317_999).tasks[0].status, "sleeping");
+    assert_ne!(e.view(n + 318_000).tasks[0].status, "sleeping");
+    assert!(!sleep::pending(&f, n + 318_000));
+    e.advance(n + 13 * 3_600_000);
+    assert!(e.view(n + 13 * 3_600_000).tasks.is_empty());
+}
+
+#[test]
+fn sleeping_parent_stays_active_while_a_nested_worker_runs() {
+    let (mut e, p, n) = isolated("clock-workers");
+    let root = path(&p, 1);
+    let worker = path(&p, 2);
+    let nested = path(&p, 3);
+    let db = activity::Database::fixture(&p.codex_home.join("state_5.sqlite"));
+    db.query(
+        "CREATE TABLE threads(id TEXT, rollout_path TEXT, updated_at_ms INT, archived INT, thread_source TEXT)",
+        |_| (),
+    )
+    .unwrap();
+    db.query("CREATE TABLE thread_spawn_edges(child_thread_id TEXT, parent_thread_id TEXT, status TEXT)", |_| ())
+        .unwrap();
+    for (i, file) in [&root, &worker, &nested].into_iter().enumerate() {
+        let id = codex::session_id_from_path(file);
+        let rollout = file.to_string_lossy().replace('\'', "''");
+        let source = if i == 0 { "user" } else { "subagent" };
+        db.query(&format!("INSERT INTO threads VALUES('{id}','{rollout}',{n},0,'{source}')"), |_| ()).unwrap();
+        fs::write(file, header(n, i + 1, i != 0) + &event(n, "task_started", 0) + &event(n, "token_count", 100))
+            .unwrap();
+        if i > 0 {
+            let parent = codex::session_id_from_path(&path(&p, i));
+            db.query(&format!("INSERT INTO thread_spawn_edges VALUES('{id}','{parent}','open')"), |_| ()).unwrap();
+        }
+    }
+    append(&root, &clock_call(n, "parent", 660000));
+    append(&worker, &clock_call(n, "worker", 240000));
+    e.full_scan(n);
+    let v = e.view(n);
+    assert_eq!(v.tasks.len(), 1);
+    assert_eq!(v.tasks[0].sleep_until, Some(n + 660000));
+    assert_eq!(v.overall_status, "active");
+    assert_eq!(v.tasks[0].status, "active");
+    assert_eq!(v.tasks[0].snapshot.as_ref().unwrap().average_tps, Some(0.0));
+    append(&nested, &event(n + 100, "task_complete", 0));
+    e.full_scan_activity(n + 100);
+    assert_eq!(e.view(n + 100).overall_status, "sleeping");
+    append(&worker, &clock_output(n + 200, "worker"));
+    e.full_scan_activity(n + 200);
+    assert_eq!(e.view(n + 200).overall_status, "active");
+    append(&worker, &event(n + 300, "turn_aborted", 0));
+    e.full_scan_activity(n + 300);
+    let v = e.view(n + 300);
+    assert_eq!(v.overall_status, "sleeping");
+    assert_eq!(v.tasks[0].sleep_until, Some(n + 660000));
+    assert_eq!(v.tasks[0].snapshot.as_ref().unwrap().task_total, 100);
+}

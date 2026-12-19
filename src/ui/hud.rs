@@ -298,11 +298,42 @@ fn metric_text(m: &format::Metric) -> String {
     format!("{} {}", m.label, m.value)
 }
 
+/// Derive the countdown from its deadline. Delayed frames and system resume
+/// must not accumulate drift, or show 00:00 before the wake event arrives.
+pub(super) fn sleep_seconds(task: &TaskView, now: i64) -> Option<i64> {
+    let left = task.sleep_until?.saturating_sub(now);
+    (left > 0).then(|| 1 + (left - 1) / 1000)
+}
+
+fn countdown(seconds: i64) -> String {
+    let (hours, minutes, secs) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes:02}:{secs:02}")
+    }
+}
+
+fn task_status_text(t: &TaskView, c: &Ctx) -> String {
+    let label = c.loc.get(status_key(t.status));
+    if let Some(left) = sleep_seconds(t, c.now) {
+        if t.status == "active" {
+            format!("{} · {} {}", c.loc.get("statusWorkerActive"), c.loc.get("statusParentSleeping"), countdown(left))
+        } else {
+            format!("{label} {}", countdown(left))
+        }
+    } else {
+        label.to_string()
+    }
+}
+
 /// `GetTaskMetricsText`.
 pub fn task_metrics_text(t: &TaskView, c: &Ctx, list: bool) -> String {
-    let Some(snapshot) = &t.snapshot else { return c.loc.get("waiting").into() };
+    let Some(snapshot) = &t.snapshot else {
+        return if t.sleep_until.is_some() { task_status_text(t, c) } else { c.loc.get("waiting").into() };
+    };
     let s = c.s;
-    let mut parts = vec![c.loc.get(status_key(t.status)).to_string()];
+    let mut parts = vec![task_status_text(t, c)];
     if (list || s.bubble_fields.model) && !snapshot.model.trim().is_empty() {
         parts.push(snapshot.model.clone());
     }
@@ -339,7 +370,7 @@ pub fn task_metrics_text(t: &TaskView, c: &Ctx, list: bool) -> String {
 
 fn average_tps_text(t: &TaskView, c: &Ctx) -> String {
     let dsh=t.source==Source::Dsh;
-    let value=if !dsh && t.status!="active" { Some(0.0) } else { t.snapshot.as_ref().and_then(|s|s.average_tps) };
+    let value = if !dsh && (t.status != "active" || t.sleep_until.is_some()) { Some(0.0) } else { t.snapshot.as_ref().and_then(|s| s.average_tps) };
     let number=value.map(|v| if dsh {
         // Harness rounds to whole tokens at 10 TPS and above, otherwise one decimal.
         if v>=10.0 { format!("{}",v.round() as i64) } else { ((v*10.0).round()/10.0).to_string() }
@@ -487,7 +518,13 @@ fn content_panel(c: &Ctx, m: &MainModel, status: &str, attention: bool, actions:
             .fx(fx_key("main.dot"))
             .at(0, 0),
     );
-    header.push(metrics_panel(c, m).at(0, 1));
+    let folded = !m.list_visible && super::sleep_group::eligible(m.view, c.now);
+    let info = if folded {
+        sleep_item(c, tasks).unwrap_or_else(|| metrics_panel(c, m))
+    } else {
+        metrics_panel(c, m)
+    };
+    header.push(info.at(0, 1));
     if !tasks.is_empty() {
         let list_expanded = m.list_visible;
         let k = type_scale(s);
@@ -524,7 +561,7 @@ fn content_panel(c: &Ctx, m: &MainModel, status: &str, attention: bool, actions:
                     .finish(Finish::Chevron { key: ID_TOGGLE, open: list_expanded })
                     .va(Align::Center);
                     let mut content = El::hstack().ha(Align::Center).va(Align::Center);
-                    if !list_expanded {
+                    if !list_expanded && !folded {
                         content.push(El::text(tasks.len().to_string(), font(&s.theme.font_family, scaled(12.0, k), 600), blue).va(Align::Center).m(Th::new(0.0, 0.0, 4.0, 0.0)));
                     }
                     content.push(chevron);
@@ -593,9 +630,13 @@ fn value_text(s: &Settings, text: impl Into<String>, color: Option<&str>) -> El 
 
 /// A classic labelled metric (label then value; stacked for the cards layout).
 fn metric_item(s: &Settings, label: &str, value: &str, color: Option<&str>) -> El {
+    labeled_item(s, label, value_text(s, value, color))
+}
+
+fn labeled_item(s: &Settings, label: &str, value: El) -> El {
     let cards = s.layout == "cards";
     let label = label_text(s, label).m(scale_th(if cards { Th::new(0.0, 0.0, 0.0, 2.0) } else { Th::new(0.0, 0.0, density(&s.list_density).label_gap, 0.0) }, type_scale(s)));
-    let content = if cards { El::vstack() } else { El::hstack() }.child(label).child(value_text(s, value, color));
+    let content = if cards { El::vstack() } else { El::hstack() }.child(label).child(value);
     item_container(s).va(Align::Center).child(content.va(Align::Center))
 }
 
@@ -704,7 +745,7 @@ fn quota_sources(c: &Ctx, d: &crate::model::Snapshot, account: &crate::engine::A
         });
     }
     sources.retain(|source| tasks.iter().any(|t| {
-        if !matches!(t.status, "active" | "waiting" | "listening") {
+        if !matches!(t.status, "active" | "waiting" | "listening" | "sleeping") {
             return false;
         }
         if source.source == Source::Antigravity {
@@ -848,14 +889,19 @@ fn rhythm_item(c: &Ctx, m: &MainModel) -> El {
 }
 
 /// Compact task summary: "3 tasks · 2 running · 1 waiting".
-fn status_item(c: &Ctx, tasks: &[TaskView]) -> El {
+fn status_item(c: &Ctx, tasks: &[TaskView], list_visible: bool) -> El {
     let s = c.s;
     let running = tasks.iter().filter(|t| t.status == "active").count();
     let waiting = tasks.iter().filter(|t| t.status == "waiting").count();
+    let sleeping = if list_visible { tasks.iter().filter(|t| t.status == "sleeping").count() } else { 0 };
     let mut row = El::hstack().va(Align::Center);
     row.push(value_text(s, tasks.len().to_string(), None).m(Th::new(0.0, 0.0, 4.0, 0.0)));
     row.push(label_text(s, c.loc.get("statusTasksUnit")));
-    for (n, key, color) in [(running, "statusRunningUnit", None), (waiting, "statusWaitingUnit", Some(QUOTA_WARN))] {
+    for (n, key, color) in [
+        (running, "statusRunningUnit", None),
+        (waiting, "statusWaitingUnit", Some(QUOTA_WARN)),
+        (sleeping, "statusSleepingUnit", None),
+    ] {
         if n > 0 {
             row.push(label_text(s, "\u{00B7}").m(Th::new(6.0, 0.0, 6.0, 0.0)));
             row.push(value_text(s, n.to_string(), color).m(Th::new(0.0, 0.0, 4.0, 0.0)));
@@ -897,6 +943,48 @@ fn waiting_badge(c: &Ctx, tasks: &[TaskView]) -> Option<El> {
     )
 }
 
+/// A folded list shows the next wake-up. In an expanded list each task
+/// owns its countdown, so the summary stays the same width once opened.
+fn sleep_item(c: &Ctx, tasks: &[TaskView]) -> Option<El> {
+    // A sleeping parent with a running worker is included in the running
+    // count. Show its timer separately only when no task is fully asleep.
+    let delegated = !tasks.iter().any(|t| t.status == "sleeping");
+    let mut sleepers: Vec<_> = tasks.iter()
+        .filter(|t| if delegated { t.status == "active" } else { t.status == "sleeping" })
+        .filter_map(|t| Some((t.sleep_until?, t.number, sleep_seconds(t, c.now)?))).collect();
+    sleepers.sort_unstable();
+    let (_, number, first) = *sleepers.first()?;
+    let mut tip = sleepers.iter().take(8).map(|(at, number, _)| {
+        format!("#{number}  {}", time::local_hms(*at))
+    }).collect::<Vec<_>>();
+    if sleepers.len() > tip.len() { tip.push(format!("+{}", sleepers.len() - tip.len())); }
+    let label = c.loc.get(if delegated { "statusParentSleeping" } else { "statusSleeping" });
+    let label = match sleepers.len() {
+        1 if tasks.len() > 1 => format!("#{number} {label}"),
+        1 => label.to_string(),
+        n => format!("{label} ×{n}"),
+    };
+    let clock = value_text(c.s, countdown(first), None).clock(true);
+    Some(labeled_item(c.s, &label, clock).tip(tip.join("\n")))
+}
+
+/// In the classic header add detail only for a mix involving timers.
+fn timed_breakdown(c: &Ctx, tasks: &[TaskView], list_visible: bool) -> String {
+    if !tasks.iter().any(|t| t.sleep_until.is_some()) { return String::new(); }
+    if tasks.len() == 1 && tasks[0].status == "active" && !list_visible {
+        return format!(" · {}", c.loc.get("statusWorkerActive"));
+    }
+    let mut suffix = String::new();
+    let mut add = |count: usize, key: &str| {
+        if count > 0 { suffix.push_str(&format!(" · {count} {}", c.loc.get(key))); }
+    };
+    // Count each user task once, regardless of how many workers it owns.
+    let running = tasks.iter().filter(|t| t.status == "active").count();
+    add(running, "statusRunningUnit");
+    if list_visible { add(tasks.iter().filter(|t| t.status == "sleeping").count(), "statusSleepingUnit"); }
+    suffix
+}
+
 fn metrics_panel(c: &Ctx, m: &MainModel) -> El {
     let s = c.s;
     let view = m.view;
@@ -912,10 +1000,14 @@ fn metrics_panel(c: &Ctx, m: &MainModel) -> El {
             } else {
                 c.loc.get("waiting")
             };
-            wrap.push(
-                El::text(text, font(&s.theme.font_family, s.font_size, 600), solid(&s.foreground, "#FFFFFFFF", Role::Primary, s, "idle", false))
-                    .va(Align::Center),
-            );
+            if !view.paused && let Some(timer) = sleep_item(c, &view.tasks) {
+                wrap.push(timer);
+            } else {
+                wrap.push(
+                    El::text(text, font(&s.theme.font_family, s.font_size, 600), solid(&s.foreground, "#FFFFFFFF", Role::Primary, s, "idle", false))
+                        .va(Align::Center),
+                );
+            }
             if !view.paused && !view.tasks.is_empty() {
                 let mut account = crate::model::Snapshot::default();
                 view.account.apply_to(&mut account);
@@ -945,11 +1037,15 @@ fn metrics_panel(c: &Ctx, m: &MainModel) -> El {
     if s.field("activeTasks") {
         if s.main.status_style == "classic" {
             let classic = add_source_breakdown(metrics.iter().filter(|mt| mt.key == "activeTasks").cloned().collect(), &view.tasks);
-            for metric in classic {
+            for mut metric in classic {
+                metric.value.push_str(&timed_breakdown(c, &view.tasks, m.list_visible));
                 items.push(metric_item(s, &metric.label, &metric.value, None));
             }
         } else {
-            items.push(status_item(c, &view.tasks));
+            items.push(status_item(c, &view.tasks, m.list_visible));
+        }
+        if !m.list_visible && let Some(timer) = sleep_item(c, &view.tasks) {
+            items.push(timer);
         }
     }
     items.extend(quota_items(c, display, &view.account, &view.tasks));
@@ -1093,6 +1189,7 @@ pub(super) fn task_row(c: &Ctx, t: &TaskView, index: u32, detached: bool, row_ga
             solid(&s.muted, "#FF667085", Role::Secondary, s, status, false)
         },
     )
+    .clock(t.sleep_until.is_some())
     .va(Align::Center)
     .ha(Align::Stretch)
     .tip(if s.show_average_tps { format!("{metrics_text}\n{}",average_tps_tooltip(t,c)) } else { metrics_text })
@@ -1301,6 +1398,7 @@ pub fn build_bubble(c: &Ctx, t: &TaskView, collapsed: bool, manual: Option<(f32,
                         solid(&s.muted, "#FF667085", Role::Secondary, s, status, false)
                     },
                 )
+                .clock(t.sleep_until.is_some())
                 .max_w(520.0 * k)
                 .tip(if s.show_average_tps { average_tps_tooltip(t,c) } else { String::new() })
                 .va(Align::Center),
@@ -1458,6 +1556,86 @@ mod quota_tests {
         assert!(check(&doc,&task,true).contains("TPS 7.5"));
         task.snapshot.as_mut().unwrap().average_tps=None;
         assert!(check(&doc,&task,true).contains("TPS --"));
+    }
+
+    #[test]
+    fn folded_timer_names_one_task_or_uses_the_earliest_deadline() {
+        let catalog = Catalog::load(std::path::Path::new("no-locales"));
+        let settings = Settings::from(&crate::config::defaults());
+        let ctx = Ctx { s: &settings, loc: &catalog.zh, sloc: &catalog.zh, zh: &catalog.zh, en: &catalog.en, now: 1000, image_available: false };
+        let mut tasks: Vec<_> = (1..=3).map(|i| crate::ui::preview::synthetic(i, 1000)).collect();
+        fn labels(el: &El) -> Vec<String> {
+            let mut text = Vec::new();
+            if let Kind::Text { text: value, .. } = &el.kind { text.push(value.clone()); }
+            for child in &el.children { text.extend(labels(child)); }
+            text
+        }
+        assert!(sleep_item(&ctx, &tasks).is_none());
+        tasks[1].sleep_until = Some(49_000);
+        assert_eq!(labels(&sleep_item(&ctx, &tasks).unwrap()), ["#2 主任务休眠", "00:48"]);
+        tasks[1].status = "sleeping";
+        assert_eq!(labels(&sleep_item(&ctx, &tasks).unwrap()), ["#2 休眠", "00:48"]);
+        tasks[0].status = "sleeping";
+        tasks[0].sleep_until = Some(101_000);
+        tasks[2].status = "sleeping";
+        tasks[2].sleep_until = Some(120_000);
+        assert_eq!(labels(&sleep_item(&ctx, &tasks).unwrap()), ["休眠 ×3", "00:48"]);
+    }
+
+    #[test]
+    fn clock_digits_preserve_measure_and_arrangement_across_dpis() {
+        use crate::ui::{gfx::Gfx, layout};
+        use windows::Win32::System::Com::*;
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+        let gfx = Gfx::new().unwrap();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let ctx = layout::Ctx { gfx: &gfx, scale };
+            for (family, size, weight) in [(UI_FAMILY, 14.0, 600), ("Microsoft YaHei UI", 12.0, 400)] {
+                for prefix in ["", "休眠 ", "子代理运行 · 主任务休眠 01:"] {
+                    let mut sizes = Vec::new();
+                    for digit in 0..10 {
+                        let label = format!("{prefix}0{digit}:0{digit} · TPS 0");
+                        let mut el = El::text(label, font(family, size, weight), Paint::None).clock(true);
+                        let dims = layout::layout_root(&mut el, (1200.0, 400.0), &ctx);
+                        sizes.push(((dims.0 * scale).round() as i32, (dims.1 * scale).round() as i32));
+                    }
+                    assert!(sizes.iter().all(|size| size == &sizes[0]), "{family} {prefix} {scale} {sizes:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sleeping_rows_use_deadlines_and_keep_tps_zero() {
+        let catalog = Catalog::load(std::path::Path::new("no-locales"));
+        let mut doc = crate::config::defaults();
+        doc["multiTask"]["showAverageTps"] = serde_json::json!(true);
+        let settings = Settings::from(&doc);
+        let mut task = crate::ui::preview::synthetic(1, 1000);
+        task.status = "sleeping";
+        task.sleep_until = Some(49_000);
+        for (loc, label) in [(&catalog.zh, "休眠"), (&catalog.en, "Sleeping"), (&catalog.symbols, "☾")] {
+            let ctx = Ctx { s: &settings, loc, sloc: loc, zh: &catalog.zh, en: &catalog.en, now: 1001, image_available: false };
+            for list in [true, false] {
+                let row = task_metrics_text(&task, &ctx, list);
+                assert!(row.starts_with(&format!("{label} 00:48 · ")), "{row}");
+                assert!(row.contains(&format!("{} 0", loc.get("averageTps"))));
+            }
+            assert!(sleep_item(&ctx, std::slice::from_ref(&task)).is_some());
+            assert!(waiting_badge(&ctx, std::slice::from_ref(&task)).is_none());
+        }
+        let ctx = Ctx { s: &settings, loc: &catalog.zh, sloc: &catalog.zh, zh: &catalog.zh, en: &catalog.en, now: 1001, image_available: false };
+        let mut delegated = task.clone();
+        delegated.status = "active";
+        let row = task_metrics_text(&delegated, &ctx, true);
+        assert!(row.starts_with("子代理运行 · 主任务休眠 00:48 · ") && row.contains("TPS 0"), "{row}");
+        let mix = [delegated, task.clone()];
+        assert_eq!(timed_breakdown(&ctx, &mix, true), " · 1 运行 · 1 休眠");
+        assert_eq!(timed_breakdown(&ctx, &mix, false), " · 1 运行");
+        assert_eq!(sleep_seconds(&task, 48_999), Some(1));
+        assert_eq!(sleep_seconds(&task, 49_000), None);
+        assert_eq!(countdown(3601), "01:00:01");
+        assert_eq!(countdown(43_200), "12:00:00");
     }
 
     #[test]

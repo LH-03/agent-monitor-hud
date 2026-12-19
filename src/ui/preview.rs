@@ -38,8 +38,17 @@ pub fn run(args: &[String]) -> i32 {
         tasks[2].client = "dsh-desktop";
         tasks[2].provider = "deepseek".into();
     }
+    if let Ok(durations) = std::env::var("CODEX_MONITOR_HUD_PREVIEW_SLEEP_MS") {
+        for (task, value) in tasks.iter_mut().zip(durations.split(',')) {
+            if let Ok(ms @ 1..=43_200_000) = value.trim().parse::<i64>() {
+                task.status = "sleeping";
+                task.sleep_until = Some(now + ms);
+            }
+        }
+    }
     if std::env::var("CODEX_MONITOR_HUD_PREVIEW_WAITING").is_ok() {
         tasks[1].status = "waiting";
+        tasks[1].sleep_until = None;
     }
     let snapshots: Vec<&Snapshot> = tasks.iter().filter_map(|t| t.snapshot.as_ref()).collect();
     let mut display = crate::engine::aggregate(&snapshots, "{tasks} tasks / {models} models");
@@ -51,7 +60,8 @@ pub fn run(args: &[String]) -> i32 {
         today_cost: Some(18.4),
         minutes: (0..crate::engine::ledger::MINUTES as i64).map(|i| (i * 37 % 11) * 900 + (i % 7) * 400).collect(),
     };
-    let view = View { revision: 1, tasks: tasks.clone(), overall_status: "active", display: Some(display), initial_scan_complete: true, paused: false, ledger, account: Default::default() };
+    let overall_status = if tasks.iter().all(|t| t.status == "sleeping") { "sleeping" } else { "active" };
+    let view = View { revision: 1, tasks: tasks.clone(), overall_status, display: Some(display), initial_scan_complete: true, paused: false, ledger, account: Default::default() };
     let scenes = args.get(2).map(String::as_str).unwrap_or("all");
     let wanted = |name: &str| scenes == "all" || scenes.split(',').any(|s| s == name);
     if wanted("quota-review")
@@ -228,7 +238,7 @@ pub fn run(args: &[String]) -> i32 {
                 _ => {
                     let mut actions = ActionMap::new();
                     let detached = HashSet::new();
-                    let model = MainModel { view: &view, detached: &detached, list_visible: mode != "summary", quiet: mode == "quiet", overall: "active", show_grip: false, spread: (0.0, 0.0) };
+                    let model = MainModel { view: &view, detached: &detached, list_visible: mode != "summary", quiet: mode == "quiet", overall: view.overall_status, show_grip: false, spread: (0.0, 0.0) };
                     hud::build_main(&ctx, &model, &mut actions)
                 }
             };
@@ -325,6 +335,7 @@ pub(super) fn synthetic(i: u32, now: i64) -> TaskView {
         workspace: format!("Synthetic {i}"),
         started_at: now,
         status: "active",
+        sleep_until: None,
         snapshot: Some(snapshot),
         last_usage_at: now,
         last_write_at: now,

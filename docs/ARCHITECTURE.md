@@ -64,9 +64,15 @@ tight and a fully spread layout; type never scales and the bubble never reflows 
   model for pricing. The read-only thread index supplies a display fallback only.
   File and index changes trigger discovery. Task activity comes from turn events, progress
   and usage records, so a settings write cannot revive an old conversation.
+- A Codex `clock.sleep` call carries the requested duration. Its timestamp and duration give
+  the wake time. The call's own `completed` flag refers to the submitted arguments. A matching
+  tool return, completion event, user interruption or turn boundary clears the timer.
+  The startup and resume scans probe bounded log tails for sleeps outside the usual activity
+  window. The UI renders remaining time locally, without publishing a new registry every second.
 - The spawn index links recent child threads to their top-level tasks. The HUD checks each child's
-  latest turn boundary before extending the parent task's activity. Child threads share the parent's
-  row and do not feed its token counters.
+  latest turn boundary and excludes sleeping workers before extending the parent task's activity.
+  A running descendant takes precedence over a sleeping parent for overall activity. The parent's
+  timer remains visible. Child threads share the parent's row and do not feed its token counters.
 
 ### DeepSeek Harness
 

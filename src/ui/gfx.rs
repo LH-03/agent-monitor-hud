@@ -25,6 +25,7 @@ pub struct Gfx {
     pub d2d: ID2D1Factory1,
     pub dwrite: IDWriteFactory2,
     formats: RefCell<HashMap<FontKey, IDWriteTextFormat>>,
+    digit_widths: RefCell<HashMap<(FontKey, u32), f32>>,
     fallbacks: RefCell<HashMap<String, IDWriteFontFallback>>,
     geometries: RefCell<HashMap<String, ID2D1PathGeometry>>,
     family_exists: RefCell<HashMap<String, bool>>,
@@ -54,6 +55,7 @@ impl Gfx {
                 d2d,
                 dwrite,
                 formats: RefCell::new(HashMap::new()),
+                digit_widths: RefCell::new(HashMap::new()),
                 fallbacks: RefCell::new(HashMap::new()),
                 geometries: RefCell::new(HashMap::new()),
                 family_exists: RefCell::new(HashMap::new()),
@@ -206,6 +208,27 @@ impl Gfx {
             self.dwrite
                 .CreateGdiCompatibleTextLayout(&wide, &format, max_width.max(0.0), max_height.max(0.0), pixels_per_dip, None, false)
                 .ok()
+        }
+    }
+
+    /// GDI-compatible hinting can give digits different pixel widths even
+    /// within one typeface. Use the widest digit at this DPI for each slot.
+    pub fn align_clock(&self, layout: &IDWriteTextLayout, key: &FontKey, scale: f32, range: DWRITE_TEXT_RANGE) {
+        let Ok(run) = layout.cast::<IDWriteTextLayout1>() else { return };
+        let mut widths = self.digit_widths.borrow_mut();
+        if widths.len() >= 128 { widths.clear(); }
+        let width = *widths.entry((key.clone(), scale.to_bits())).or_insert_with(|| {
+            let Some(probe) = self.layout("0123456789", key, 1000.0, 1000.0, scale) else { return 0.0 };
+            let mut metrics = [DWRITE_CLUSTER_METRICS::default(); 10];
+            let mut count = 0;
+            unsafe {
+                if probe.GetClusterMetrics(Some(&mut metrics), &mut count).is_err() { return 0.0; }
+            }
+            metrics.iter().map(|m| m.width).fold(0.0, f32::max)
+        });
+        for offset in (0..range.length).step_by(3) {
+            let digits = DWRITE_TEXT_RANGE { startPosition: range.startPosition + offset, length: 2 };
+            unsafe { let _ = run.SetCharacterSpacing(0.0, 0.0, width, digits); }
         }
     }
 

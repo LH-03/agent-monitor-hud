@@ -110,12 +110,19 @@ pub fn read_identity(path: &Path) -> Identity {
     Identity::default()
 }
 
-/// Inspect only the worker's last turn boundary. Treat an empty completion
-/// as closed too; the subagent doesn't have to write an answer for the HUD.
-pub(super) fn worker_turn(path: &Path, known_open: bool) -> std::io::Result<Option<bool>> {
+/// An open worker keeps the parent active unless the worker itself is
+/// sleeping. A sleeping worker can resume before the original turn boundary
+/// comes back into range, so also recognize the corresponding wake event.
+pub(super) fn worker_turn(path: &Path, known_open: bool, now: i64) -> std::io::Result<Option<bool>> {
     let mut open = None;
+    let mut clock = super::sleep::Tail::default();
     let bound = if known_open { 512 * 1024 } else { 4 * 1024 * 1024 };
     jsonl::read_tail_reverse(path, bound, 4096, |line| {
+        clock.visit(line, now);
+        if clock.sleep.is_some() || clock.woke_at.is_some() {
+            open = Some(clock.woke_at.is_some());
+            return false;
+        }
         let prefix = &line[..line.len().min(512)];
         if !contains(prefix, b"\"event_msg\"")
             || ![b"\"task_started\"".as_slice(), b"\"task_complete\"", b"\"turn_aborted\""]
@@ -374,6 +381,7 @@ pub struct Hydration {
     pub terminal: Option<(&'static str, i64)>,
     pub turn_open: bool,
     pub active_turn: String,
+    pub sleep: Option<super::sleep::Sleep>,
     pub allowance: Allowance,
     pub last_activity_at: Option<i64>,
     pub length: u64,
@@ -382,11 +390,13 @@ pub struct Hydration {
 pub fn hydrate(path: &Path, now: i64, session_id: &str) -> std::io::Result<Hydration> {
     let mut h = Hydration::default();
     let mut lifecycle_seen = false;
+    let mut clock = super::sleep::Tail::default();
     // A restart can land between a new model's response and its token_count.
     // Display the current model but price only the last settled usage.
     let mut current = ModelAt::default();
     let mut settled = ModelAt::default();
     h.length = jsonl::read_tail_reverse(path, 32 * 1024 * 1024, 8192, |line| {
+        clock.visit(line, now);
         if (current.needs_response() || (h.usage.is_some() && settled.needs_response()))
             && contains(&line[..line.len().min(2048)], b"\"token_usage_record\"")
             && let Ok(root) = serde_json::from_slice::<Value>(line)
@@ -446,6 +456,13 @@ pub fn hydrate(path: &Path, now: i64, session_id: &str) -> std::io::Result<Hydra
         !(lifecycle_seen && h.usage.is_some() && h.allowance.available()
             && settled.closed && !h.workspace.is_empty())
     })?;
+    if h.terminal.is_none() {
+        if let Some(at) = clock.sleep.as_ref().map(|s| s.started).or(clock.woke_at) {
+            h.last_activity_at = Some(h.last_activity_at.unwrap_or(0).max(at));
+        }
+        h.turn_open |= clock.sleep.is_some();
+        h.sleep = clock.sleep;
+    }
     h.model = current.resolve();
     h.usage_model = settled.resolve();
     Ok(h)

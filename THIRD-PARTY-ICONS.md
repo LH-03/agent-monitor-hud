@@ -1,6 +1,6 @@
 # Application identity marks
 
-These vector paths identify the monitored applications. Brand artwork and trademarks belong to their respective owners. The project’s MIT license covers its original code.
+These vector paths identify the monitored applications. Brand artwork and trademarks belong to their respective owners. They are subject to their owners' rights and are not relicensed by the project's MITNC-1.0 license.
 
 - OpenAI knot in `openai.path` comes from the Codex desktop application.
 - The DeepSeek whale in `deepseek.path` comes from the [DeepSeek chat favicon](https://fe-static.deepseek.com/chat/favicon.svg).

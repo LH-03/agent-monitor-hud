@@ -1,11 +1,11 @@
 [package]
 name = "agent-monitor-hud"
-version = "4.7.1"
+version = "4.7.2"
 edition = "2024"
 publish = false
 description = "Native real-time HUD for Codex, DeepSeek Harness and Google Antigravity tasks on Windows"
 repository = "https://github.com/LH-03/agent-monitor-hud"
-license = "MIT"
+license-file = "LICENSE"
 build = "build.rs"
 
 [[bin]]

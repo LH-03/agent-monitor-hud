@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.7.2 - License update
+
+- Adopt MITNC-1.0 for the project's own work and update the repository, plugin metadata and distribution package.
+- Preserve the previous MIT license and the separate third-party license and trademark notices.
+
 ## 4.7.1 - Codex Persistent mode sleep tracking
 
 - Show a countdown for each scheduled sleep. Detect early wake-ups and recover pending timers when the HUD restarts or monitoring resumes.

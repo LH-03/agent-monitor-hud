@@ -1,6 +1,6 @@
 # Agent Monitor HUD
 
-> [简体中文](README.zh-CN.md) · Windows x64 · formerly **Codex Monitor HUD**
+> [简体中文](README.zh-CN.md) · Windows x64 · [MITNC-1.0](LICENSE) · formerly **Codex Monitor HUD**
 
 A small, always-on-top overlay that shows what your coding agents are doing right now — **Codex**,
 **DeepSeek Harness** and **Google Antigravity** — with token usage, context, task state and available
@@ -151,4 +151,4 @@ Cost figures are API-list-price estimates, not your subscription bill. Windows x
 
 The 3.x history remains in this repository.
 
-MIT License.
+The project is distributed under [MITNC-1.0](LICENSE), a source-available license. Versions previously published under MIT remain available under that license. See [LICENSE-MIT-PRIOR](LICENSE-MIT-PRIOR), [third-party notices](THIRD-PARTY-NOTICES.txt), and [application identity marks](THIRD-PARTY-ICONS.md) for material with separate terms.

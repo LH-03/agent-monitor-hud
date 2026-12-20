@@ -1,6 +1,6 @@
 # Agent Monitor HUD
 
-> [English](README.md) · Windows x64 · 原名 **Codex Monitor HUD**
+> [English](README.md) · Windows x64 · [MITNC-1.0](LICENSE) · 原名 **Codex Monitor HUD**
 
 一个常驻桌面最上层的小浮窗，实时显示你的编程 Agent 正在做什么——**Codex**、
 **DeepSeek Harness** 和 **Google Antigravity**。通过本地元数据和可选的官方账户查询，显示 Token 用量、上下文、任务状态及可用的账户读数。
@@ -147,4 +147,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
 
 3.x 的历史仍保留在本仓库中。
 
-MIT 许可证。
+项目采用 [MITNC-1.0](LICENSE) 源码可用协议。此前按 MIT 发布的版本仍可依照原协议使用。另见 [原 MIT 协议](LICENSE-MIT-PRIOR)、[第三方许可声明](THIRD-PARTY-NOTICES.txt)和[应用图标说明](THIRD-PARTY-ICONS.md)，这些内容可能适用各自的条款。

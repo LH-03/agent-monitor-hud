@@ -1,6 +1,6 @@
 # Application identity marks
 
-These small vector paths identify monitored applications. Brand artwork and trademarks remain the property of their respective owners; the project MIT license covers its original code, not third-party brand marks.
+These small vector paths identify monitored applications. Brand artwork and trademarks remain the property of their respective owners and are not relicensed by the project's MITNC-1.0 license.
 
 - `openai.path`: the official OpenAI regular knot path from the locally installed Codex application asset `openai_logo_regular-ceb75a1754fa.svg` (24-unit viewbox). Rendered white for Codex desktop identity and in the existing colour for account quota.
 - `deepseek.path`: the official DeepSeek whale from https://fe-static.deepseek.com/chat/favicon.svg, referenced by the DeepSeek chat page (50-unit viewbox). Rendered in the original `#4D6BFE` colour for Harness identity and balance groups.
